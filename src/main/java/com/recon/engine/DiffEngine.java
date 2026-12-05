@@ -171,8 +171,9 @@ public class DiffEngine {
         if (budget == Long.MAX_VALUE) return;
         long detailRows = Math.max(1_000, budget * 4 / 5 / perRow);   // differences, added and removed rows share 80%
         long equalRows = Math.max(100, budget / 5 / perRow);         // fully matching rows get 20%
-        l.detailLeft.set(detailRows);
-        l.equalLeft.set(equalRows);
+        int parts = Math.max(1, res.partitions);
+        l.detailQuota = Math.max(1, (detailRows + parts - 1) / parts);
+        l.equalQuota = Math.max(1, (equalRows + parts - 1) / parts);
         res.detailRowBudget = detailRows;
         res.equalRowBudget = equalRows;
     }
@@ -191,12 +192,9 @@ public class DiffEngine {
         boolean[] sumMask;           // totals computed
         boolean[] display;           // detail values shown in canonical form (non-default number format / value map)
         boolean anyDisplay;
-        // memory budget for kept detail rows, shared by all partitions of one run
-        java.util.concurrent.atomic.AtomicLong detailLeft = new java.util.concurrent.atomic.AtomicLong(Long.MAX_VALUE);
-        java.util.concurrent.atomic.AtomicLong equalLeft = new java.util.concurrent.atomic.AtomicLong(Long.MAX_VALUE);
-
-        boolean takeDetail() { return detailLeft.getAndDecrement() > 0; }
-        boolean takeEqual() { return equalLeft.getAndDecrement() > 0; }
+        // memory budget for kept detail rows, split evenly over the partitions so the kept set is the same on every
+        // run of the same inputs (a shared first-come budget depended on thread timing)
+        long detailQuota = Long.MAX_VALUE, equalQuota = Long.MAX_VALUE;
     }
 
     public static final String ROW_COUNT = "row_count";
@@ -562,6 +560,10 @@ public class DiffEngine {
         return out;
     }
 
+    private static long kept(Partial p) {
+        return (long) p.diffRows.size() + p.onlyARows.size() + p.onlyBRows.size();
+    }
+
     private Partial diffPartition(Path dir, int p, Layout l, EngineSettings st) {
         int ng = l.groupA.length;
         Partial out = new Partial(l.n, ng);
@@ -580,7 +582,7 @@ public class DiffEngine {
                 if (a == null) {
                     out.onlyB++;
                     for (int g = 0; g < ng; g++) out.group(g, gB[g]).onlyB++;
-                    if (out.onlyBRows.size() < st.maxDetailRows && l.takeDetail())
+                    if (out.onlyBRows.size() < st.maxDetailRows && kept(out) < l.detailQuota)
                         out.onlyBRows.add(new DiffResult.SideRow(pick(row, l.keyB), gB, displayRow(row, l, false), dup));
                     continue;
                 }
@@ -607,10 +609,10 @@ public class DiffEngine {
                 if (nm > 0) {
                     out.withDiffs++;
                     out.cellDiffs += nm;
-                    if (out.diffRows.size() < st.maxDetailRows && l.takeDetail())
+                    if (out.diffRows.size() < st.maxDetailRows && kept(out) < l.detailQuota)
                         out.diffRows.add(new DiffResult.RowDiff(pick(a, l.keyA), gA, gB, display(a, l.idxA, l, true), display(row, l.idxB, l, false),
                                 Arrays.copyOf(scratch, nm), dup));
-                } else if (out.equalRows.size() < st.maxEqualRows && l.takeEqual()) {
+                } else if (out.equalRows.size() < st.maxEqualRows && out.equalRows.size() < l.equalQuota) {
                     out.equalRows.add(new DiffResult.RowDiff(pick(a, l.keyA), gA, gB, display(a, l.idxA, l, true), display(row, l.idxB, l, false), new int[0], dup));
                 }
             }
@@ -620,7 +622,7 @@ public class DiffEngine {
                 out.onlyA++;
                 String[] gA = groupValues(a, l.groupA);
                 for (int g = 0; g < ng; g++) out.group(g, gA[g]).onlyA++;
-                if (out.onlyARows.size() < st.maxDetailRows && l.takeDetail())
+                if (out.onlyARows.size() < st.maxDetailRows && kept(out) < l.detailQuota)
                     out.onlyARows.add(new DiffResult.SideRow(pick(a, l.keyA), gA, displayRow(a, l, true), dup));
             }
         } catch (IOException e) {

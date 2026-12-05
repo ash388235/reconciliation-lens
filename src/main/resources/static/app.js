@@ -439,7 +439,12 @@ function showProgress(j) {
   if ($('#job-rerun')) $('#job-rerun').onclick = async () => {
     try { const n = await postJson(`/jobs/${j.id}/rerun`, {}); toast('Started again as ' + n.id); location.hash = '#/job/' + encodeURIComponent(n.id); } catch (e) { toast(e.message, true); }
   };
-  if (!ended) pollTimer = setTimeout(async () => { delete JOBS[j.id]; route(); }, 1000);
+  // refresh every second, but never under an open dialog (it would close the Cancel confirmation)
+  const tick = () => {
+    if (document.querySelector('dialog[open]')) { pollTimer = setTimeout(tick, 1000); return; }
+    delete JOBS[j.id]; route();
+  };
+  if (!ended) pollTimer = setTimeout(tick, 1000);
 }
 
 // ---------------------------------------------------------------- breadcrumbs
