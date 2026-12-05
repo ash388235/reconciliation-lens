@@ -100,24 +100,46 @@ The UI/API only talk to the engine through `DiffRunner` (today `LocalDiffRunner`
 | `recon.source-cache` | `none` | `memory`: keep a feed's source rows in memory after the first lookup |
 | `recon.result-retention-days` | 0 | delete stored jobs older than this (0 = keep) |
 | `recon.s3.region` / `recon.s3.endpoint` / `recon.s3.path-style` | | S3 settings; credentials from the default AWS chain |
+| `recon.audit.checksums` | true | record SHA-256 of every input (uploads / S3 hashed while written) |
+| `recon.signoff.four-eyes` | false | the user who ran a job cannot sign it off |
+| `recon.review.cache-seconds` | 5 | annotations by other servers appear within this time |
+| `recon.security.mode` | `none` | `none`, `basic` or `oidc` |
+| `recon.security.users-file` / `recon.security.users[i].name|password|roles` | | basic: users (BCrypt) and roles |
+| `recon.security.oidc.issuer-uri` / `jwk-set-uri` / `audience` / `roles-claim` / `user-claim` / `role-map.*` | | oidc settings |
+| `recon.security.allowed-origins` | | extra origins allowed to POST/DELETE when security is on |
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the design (read / diff / save / review / on-demand linked
 diffs / scale-out) and all persistence settings.
 
 ## REST API
 
+The full contract (every parameter and response field) is in [docs/API.md](docs/API.md). Overview:
+
 | Method | Path | |
 |---|---|---|
-| POST | `/api/uploads` (multipart `file`, `delimiter`, `sheet`) | upload a file, returns `uploadId`, headers, preview |
-| POST | `/api/uploads/server-file` `{path}` | use a file under `recon.input-root` |
+| GET | `/api/me` | current user, roles, security mode |
+| POST | `/api/uploads` (multipart `file`, `delimiter`, `sheet`) | upload a file (hashed while written), returns `uploadId`, headers, preview |
+| POST | `/api/uploads/server-file` `{path}` | use a file under `recon.input-root` (symlink-safe) or `s3://bucket/key` |
 | GET/POST/DELETE | `/api/feeds` | saved feed definitions |
-| POST | `/api/jobs` | start a reconciliation (`ReconSetup` JSON: parent/child feed configs, upload ids, link columns) |
-| GET | `/api/jobs/{id}` | status and summaries |
-| GET | `/api/jobs/{id}/summary?level=parent|child&group=` | summary, optionally for one drill-down group |
-| GET | `/api/jobs/{id}/rows?level=&tab=compare|onlyA|onlyB|dups|groups&filter=diffs|all|equal&column=&search=&page=&size=` | rows |
-| GET | `/api/jobs/{id}/export?level=&group=` | Excel report |
-| GET | `/api/jobs/{id}/source?feed=&key=&side=A\|B` | full original row(s) of a key, read back from the source data |
+| POST | `/api/jobs` | start a reconciliation (`ReconSetup` JSON) |
+| GET | `/api/jobs` | jobs, newest first (`withSignoff=true` adds sign-off state) |
+| GET | `/api/jobs/{id}` | status, who ran it, app version, input fingerprints (SHA-256), summaries with review counts |
+| GET/POST | `/api/jobs/{id}/summary` | summary of a feed or scope, with `review` (unexplained rows and deltas) |
+| GET/POST | `/api/jobs/{id}/rows` | rows (`tab=compare|issues|onlyA|onlyB|dups|groups`), scopes by link, second link, explicit `keys` |
+| GET | `/api/jobs/{id}/row?feed=&key=` | one row with headers |
+| GET/POST | `/api/jobs/{id}/explain` | root-cause drivers for a row, rows or whole feed, with reconciliation of the parent change |
+| GET | `/api/jobs/{id}/impact?feed=` | changed reference rows and who uses them |
+| GET | `/api/jobs/{id}/source?feed=&key=&side=` | original source row(s) |
+| GET | `/api/jobs/{id}/export` | Excel report (with audit cover data) of a feed or scope |
+| GET/POST | `/api/jobs/{id}/annotations` | review annotations (row, root cause, driver, feed) with history |
+| GET | `/api/jobs/{id}/review` | unexplained differences per feed, sign-off state |
+| GET/POST | `/api/jobs/{id}/signoff` | approve / reject (optional four-eyes) |
 | DELETE | `/api/jobs/{id}` | delete a stored reconciliation |
+| GET/POST | `/api/templates`, `/api/templates/{name}`, `/{name}/versions` | versioned reconciliation templates |
+| POST | `/api/templates/{name}/run` | run a template on new inputs (`{date}` placeholders) |
+| GET/POST/DELETE | `/api/templates/{name}/rules` | explanation rules applied to every new run |
+| GET | `/api/audit?jobId=&type=&limit=&format=csv` | append-only audit trail |
+| GET | `/actuator/health`, `/actuator/info`, `/actuator/prometheus` | operations |
 
 Feed inputs (`baseline` / `testrun` in `POST /api/jobs`) can be upload ids, server / NAS paths under
 `recon.input-root`, or `s3://bucket/key`. A feed with `"onDemand": true` is diffed only for the rows a user drills
@@ -125,8 +147,40 @@ into (and for what root-cause analysis needs), not up front.
 
 Example config is in `examples/basel_portfolio.json` and `examples/basel_trades.json` (also created as saved feeds on first start).
 
+## Review, sign-off and templates
+
+- **Annotate** a row, a root cause (e.g. security SEC0005), a driver from `/explain` (e.g. "trades risk-weight
+  change") or a whole feed as `EXPECTED`, `EXPLAINED`, `DEFECT` or `OPEN`, with a comment and ticket. History is
+  kept (append-only). Every row gets an effective status (row, else driver, else root cause, else feed), and
+  summaries show how many differences and how much of each number (e.g. RWA) are still **unexplained**.
+- **Sign off** a run (APPROVED / REJECTED). With `recon.signoff.four-eyes=true` the person who ran it cannot
+  approve it. An approved run is locked.
+- **Templates** save a whole setup (feeds, rules, links, on-demand flags) with versions; run them on tonight's files
+  (`{date}` placeholders in paths). An annotation can be saved as a **rule** on the template; later runs are
+  annotated automatically, so only new differences remain unexplained.
+- **Audit trail**: who ran what, app version, full setup, SHA-256 / size / modified time of every input, every
+  annotation, sign-off, template and export, as JSON lines in the result store (`GET /api/audit`).
+
+## CLI / CI gating
+
+```bash
+java -jar target/reconcile-app-0.1.0.jar --cli --template="Basel RWA" --param=date=2026-12-04 --out=out/
+java -jar target/reconcile-app-0.1.0.jar --cli --setup=setup.json --source=trades=/data/a.csv,/data/b.csv \
+     --thresholds=thresholds.json --out=out/
+```
+Writes `out/summary.json` and an Excel report per feed. Exit code 0 = match or every difference explained,
+1 = unexplained differences or a threshold breached, 2 = error. See [docs/API.md](docs/API.md#10-cli--ci-gating).
+
+## Security and operations
+
+Off by default. `recon.security.mode=basic` (users and BCrypt hashes in properties or a users file;
+`--hash-password=SECRET` prints a hash) or `oidc` (Bearer JWTs from your identity provider, roles from a claim).
+Roles: VIEWER, ANALYST (run, annotate), APPROVER (sign-off), ADMIN (feeds, templates, delete). The UI still loads;
+the API answers 401 / 403 as JSON. Actuator: `/actuator/health` (disk, result store, probes), `/actuator/info`
+(version), `/actuator/prometheus`.
+
 ## Current limits
 - Results are saved to the result store when a run finishes and reload after a restart or on another server
   sharing the store; uploads stay on disk in `recon-data/uploads` (put it on a NAS for several servers).
 - Excel inputs are read fully (Excel itself caps at ~1M rows); use CSV/text for the big feeds.
-- No login yet.
+- Security is off by default (see above); with `oidc` the bundled UI needs an auth proxy that supplies Bearer tokens.

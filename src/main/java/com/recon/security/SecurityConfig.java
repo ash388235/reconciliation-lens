@@ -143,7 +143,7 @@ public class SecurityConfig {
                 .requestMatchers("/api/me").permitAll()
                 .requestMatchers(HttpMethod.POST, "/api/jobs/*/signoff").hasRole(Roles.APPROVER)
                 .requestMatchers(HttpMethod.POST, "/api/jobs/*/annotations").hasRole(Roles.ANALYST)
-                .requestMatchers(HttpMethod.POST, "/api/jobs/*/rows", "/api/jobs/*/summary").hasRole(Roles.VIEWER)
+                .requestMatchers(HttpMethod.POST, "/api/jobs/*/rows", "/api/jobs/*/summary", "/api/jobs/*/explain").hasRole(Roles.VIEWER)
                 .requestMatchers(HttpMethod.DELETE, "/api/jobs/**").hasRole(Roles.ADMIN)
                 .requestMatchers(HttpMethod.POST, "/api/templates/*/run").hasRole(Roles.ANALYST)
                 .requestMatchers(HttpMethod.POST, "/api/templates", "/api/templates/**").hasRole(Roles.ADMIN)

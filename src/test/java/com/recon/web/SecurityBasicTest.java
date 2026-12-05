@@ -56,6 +56,11 @@ class SecurityBasicTest {
     @Test
     void rolesAreEnforced() throws Exception {
         mvc.perform(get("/api/jobs").with(httpBasic("viewer", "pw"))).andExpect(status().isOk());
+        // read-only POST queries are allowed to viewers (404: no such job, but past the role check)
+        mvc.perform(post("/api/jobs/abc/rows").with(httpBasic("viewer", "pw")).contentType(MediaType.APPLICATION_JSON).content("{}"))
+                .andExpect(status().isNotFound());
+        mvc.perform(post("/api/jobs/abc/explain").with(httpBasic("viewer", "pw")).contentType(MediaType.APPLICATION_JSON).content("{}"))
+                .andExpect(status().isNotFound());
         mvc.perform(post("/api/demo").with(httpBasic("viewer", "pw"))).andExpect(status().isForbidden())
                 .andExpect(jsonPath("$.error").exists());
         mvc.perform(post("/api/feeds").with(httpBasic("analyst", "pw")).contentType(MediaType.APPLICATION_JSON).content("{\"name\":\"x\"}"))

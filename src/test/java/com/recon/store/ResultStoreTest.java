@@ -48,6 +48,17 @@ class ResultStoreTest {
         assertThrows(NoSuchFileException.class, () -> st.open("job1", "missing.json").close());
         assertThrows(IllegalArgumentException.class, () -> st.create("../x", "job.json"));
         assertThrows(IllegalArgumentException.class, () -> st.create("job1", "../../etc/passwd"));
+        // list, append (append-only logs), delete one file
+        st.append("job2", "review/n1.jsonl", "a\n".getBytes(StandardCharsets.UTF_8));
+        st.append("job2", "review/n1.jsonl", "b\n".getBytes(StandardCharsets.UTF_8));
+        st.append("job2", "review/n2.jsonl", "c\n".getBytes(StandardCharsets.UTF_8));
+        try (InputStream in = st.open("job2", "review/n1.jsonl")) { assertEquals("a\nb\n", new String(in.readAllBytes(), StandardCharsets.UTF_8)); }
+        assertEquals(List.of("review/n1.jsonl", "review/n2.jsonl"), st.list("job2", "review/"));
+        assertEquals(List.of("job.json", "review/n1.jsonl", "review/n2.jsonl"), st.list("job2", null));
+        assertEquals(List.of(), st.list("nojob", "review/"));
+        st.delete("job2", "review/n2.jsonl");
+        st.delete("job2", "review/absent.jsonl");
+        assertEquals(List.of("review/n1.jsonl"), st.list("job2", "review/"));
         st.deleteJob("job1");
         assertEquals(List.of("job2"), st.jobIds());
         assertFalse(st.exists("job1", "job.json"));

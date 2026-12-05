@@ -36,6 +36,26 @@ public final class ExcelExporter {
             row(sh, ri++, head, "Reconciliation", job.setup.name);
             row(sh, ri++, null, "Feed", r.feedName);
             if (scopeLabel != null) row(sh, ri++, null, "Scope", scopeLabel);
+            // audit / reproducibility: who ran it, which version, on exactly which inputs
+            row(sh, ri++, null, "Reconciliation id", job.id);
+            row(sh, ri++, null, "Run by", str(job.runBy));
+            row(sh, ri++, null, "Started", str(job.started));
+            row(sh, ri++, null, "Finished", str(job.finished));
+            row(sh, ri++, null, "App version", str(job.appVersion));
+            if (job.setup.template != null) row(sh, ri++, null, "Template", job.setup.template + " v" + job.setup.templateVersion);
+            ReconJob.FeedState fs = job.feeds.get(feed);
+            if (fs != null) {
+                for (var side : List.of(Map.entry("Baseline", Optional.ofNullable(fs.baseline)), Map.entry("Test run", Optional.ofNullable(fs.testrun)))) {
+                    if (side.getValue().isEmpty()) continue;
+                    ReconJob.SourceInfo si = side.getValue().get();
+                    row(sh, ri++, null, side.getKey() + " file", str(si.fileName));
+                    row(sh, ri++, null, side.getKey() + " location", str(si.location));
+                    row(sh, ri++, null, side.getKey() + " bytes", String.valueOf(si.bytes));
+                    row(sh, ri++, null, side.getKey() + " modified", str(si.modifiedAt));
+                    row(sh, ri++, null, side.getKey() + " SHA-256", str(si.sha256));
+                }
+            }
+            row(sh, ri++, null, "Exported at", java.time.Instant.now().toString());
             for (var e : s.entrySet()) {
                 if (e.getKey().equals("columns")) continue;
                 row(sh, ri++, null, e.getKey(), String.valueOf(e.getValue()));

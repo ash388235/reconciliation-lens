@@ -280,7 +280,8 @@ public class ReviewService implements JobService.JobListener {
             ReviewSnapshot.Effective ef = g.effective(feed, e);
             c.add(ef);
             if (ef == null || !ef.explained())
-                for (String col : r.compareColumns) if (ix.isNumeric(col)) {
+                for (int ci = 0; ci < r.compareColumns.size(); ci++) if (r.hasTotal(ci)) {   // summable columns (rollup SUM)
+                    String col = r.compareColumns.get(ci);
                     BigDecimal d = ix.delta(e, col);
                     if (d != null && d.signum() != 0) un.merge(col, d, BigDecimal::add);
                 }

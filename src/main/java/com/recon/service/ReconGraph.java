@@ -300,7 +300,9 @@ public final class ReconGraph {
         prefetch(l.to, rows.stream().filter(e -> e.kind() == Kind.DIFF).toList(), new HashSet<>(Set.of(l.from, l.to)), 0);
 
         // measures: numeric columns of Y; default = changed numeric X column that Y also has
-        List<String> numericY = yr.compareColumns.stream().filter(yi::isNumeric).toList();
+        // measures: numeric columns that add up (rollup SUM); ratios such as risk_weight_pct are not summed
+        List<String> numericY = new ArrayList<>();
+        for (int i = 0; i < yr.compareColumns.size(); i++) if (yr.hasTotal(i)) numericY.add(yr.compareColumns.get(i));
         String primary = measure != null && numericY.contains(measure) ? measure : null;
         List<String> preferred = List.of("rwa", "capital_requirement", "ead", "pse", "exposure", "amount", "value", "mtm");
         if (primary == null && xRows != null) {
