@@ -36,9 +36,33 @@ public class DiffResult {
     public long onlyInA, onlyInB;
     public long cellDiffs;
     public long[] mismatchesPerColumn = new long[0];
-    /** Column totals over all (de-duplicated) rows of each side; null entries for text columns. */
+    /** Column totals over all (de-duplicated) rows of each side; null entries for text columns and rollup NONE. */
     public BigDecimal[] totalsA = new BigDecimal[0];
     public BigDecimal[] totalsB = new BigDecimal[0];
+    /** Per compare column: true when totals are computed (numeric with rollup SUM); false = show no total. */
+    public boolean[] rollupSum = new boolean[0];
+    /** Per compare column: effective type name (TEXT, NUMERIC, DATE, DATETIME, BOOLEAN). */
+    public List<String> columnTypes = new ArrayList<>();
+
+    // ---- data quality (M2): nothing is dropped or guessed silently
+    /** Per compare column: values that did not parse under the column's type/format, per side (all rows read). */
+    public long[] parseErrorsA = new long[0];
+    public long[] parseErrorsB = new long[0];
+    /** First unparseable values (capped at {@link #MAX_SAMPLES}). */
+    public List<ParseError> parseErrorSamples = new ArrayList<>();
+    public boolean parseErrorSamplesTruncated;
+    /** Rows whose number of fields differs from the header (they are padded/truncated and still compared). */
+    public long badRowsA, badRowsB;
+    public List<BadRow> badRows = new ArrayList<>();
+    public boolean badRowsTruncated;
+    /** Rows whose key columns are all blank. */
+    public long blankKeysA, blankKeysB;
+    /** Unique-key mode: matched keys that had more than one row on either side (only the first row was compared). */
+    public long matchedDuplicateKeys;
+    /** Charset used to read each side ("auto" resolves to the detected one); null for Excel. */
+    public String encodingA, encodingB;
+
+    public static final int MAX_SAMPLES = 1000;
 
     public List<RowDiff> diffRows = new ArrayList<>();
     public List<RowDiff> equalRows = new ArrayList<>();
@@ -62,13 +86,81 @@ public class DiffResult {
         return match ? "MATCH" : "DIFF";
     }
 
-    /** A matched key. a/b hold the compared column values; mismatch holds indexes into compareColumns. */
-    public record RowDiff(String[] keyValues, String[] groupsA, String[] groupsB, String[] a, String[] b, int[] mismatch) {}
+    /** Overall data-quality verdict: ERRORS (bad rows or unparseable values), WARNINGS (duplicate keys in unique-key mode, blank keys), or CLEAN. */
+    public String dataQuality() {
+        if (badRowsA + badRowsB > 0 || sum(parseErrorsA) + sum(parseErrorsB) > 0) return "ERRORS";
+        if ((!allowDuplicateKeys && duplicateKeysA + duplicateKeysB > 0) || blankKeysA + blankKeysB > 0) return "WARNINGS";
+        return "CLEAN";
+    }
 
-    /** A key present on one side only. row is the full row in that side's header order. */
-    public record SideRow(String[] keyValues, String[] groups, String[] row) {}
+    /** Counts behind {@link #dataQuality()}, for the API / UI. */
+    public Map<String, Object> dataQualitySummary() {
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("verdict", dataQuality());
+        m.put("duplicateKeysA", duplicateKeysA);
+        m.put("duplicateKeysB", duplicateKeysB);
+        m.put("duplicateKeysExpected", allowDuplicateKeys);
+        m.put("matchedDuplicateKeys", matchedDuplicateKeys);
+        m.put("badRowsA", badRowsA);
+        m.put("badRowsB", badRowsB);
+        m.put("blankKeysA", blankKeysA);
+        m.put("blankKeysB", blankKeysB);
+        m.put("parseErrorsA", sum(parseErrorsA));
+        m.put("parseErrorsB", sum(parseErrorsB));
+        Map<String, Map<String, Long>> perCol = new LinkedHashMap<>();
+        for (int i = 0; i < compareColumns.size() && i < parseErrorsA.length; i++)
+            if (parseErrorsA[i] + parseErrorsB[i] > 0) {
+                Map<String, Long> c = new LinkedHashMap<>();
+                c.put("A", parseErrorsA[i]);
+                c.put("B", parseErrorsB[i]);
+                perCol.put(compareColumns.get(i), c);
+            }
+        m.put("parseErrorsByColumn", perCol);
+        m.put("encodingA", encodingA);
+        m.put("encodingB", encodingB);
+        return m;
+    }
 
-    public record DuplicateKey(String side, String key, int count) {}
+    /** True when column i has totals (numeric, rollup SUM). */
+    public boolean hasTotal(int i) {
+        return i < rollupSum.length ? rollupSum[i] : i < numeric.length && numeric[i];
+    }
+
+    static long sum(long[] a) {
+        long s = 0;
+        if (a != null) for (long v : a) s += v;
+        return s;
+    }
+
+    /**
+     * A matched key. a/b hold the compared column values; mismatch holds indexes into compareColumns.
+     * duplicate: unique-key mode and the key had more than one row on a side (status DUPLICATE; the first row was compared).
+     */
+    public record RowDiff(String[] keyValues, String[] groupsA, String[] groupsB, String[] a, String[] b, int[] mismatch, boolean duplicate) {
+        public RowDiff(String[] keyValues, String[] groupsA, String[] groupsB, String[] a, String[] b, int[] mismatch) {
+            this(keyValues, groupsA, groupsB, a, b, mismatch, false);
+        }
+    }
+
+    /** A key present on one side only. row is the full row in that side's header order. duplicate as in RowDiff. */
+    public record SideRow(String[] keyValues, String[] groups, String[] row, boolean duplicate) {
+        public SideRow(String[] keyValues, String[] groups, String[] row) {
+            this(keyValues, groups, row, false);
+        }
+    }
+
+    /** A key with count rows on one side. lines: source line numbers of those rows (first 20; empty if not tracked). */
+    public record DuplicateKey(String side, String key, int count, long[] lines) {
+        public DuplicateKey(String side, String key, int count) {
+            this(side, key, count, new long[0]);
+        }
+    }
+
+    /** A value that did not parse. side "baseline" / "testrun"; key with columns joined by '|'; line -1 if unknown. */
+    public record ParseError(String side, String column, String key, long line, String value) {}
+
+    /** A row with the wrong number of fields. */
+    public record BadRow(String side, long line, int fields, int expected) {}
 
     public static class GroupStats {
         public long rowsA, rowsB, matched, withDiffs, onlyA, onlyB;

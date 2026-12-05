@@ -79,10 +79,12 @@ public class DiffEngine {
                         progress.accept("Filtered diff: " + keys.size() + " key(s) match");
                     }
                 }
+                res.encodingA = ra.charset();
+                res.encodingB = rb.charset();
                 progress.accept("Partitioning baseline into " + partitions + " partition(s)");
-                res.rowsA = partition(ra, partDir, "a", partitions, lay.keyA, fA);
+                res.rowsA = partition(ra, partDir, "a", partitions, lay.keyA, fA, res, true);
                 progress.accept("Partitioning test run (" + res.rowsA + " baseline rows read)");
-                res.rowsB = partition(rb, partDir, "b", partitions, lay.keyB, fB);
+                res.rowsB = partition(rb, partDir, "b", partitions, lay.keyB, fB, res, false);
             }
             res.partitions = partitions;
             res.threads = Math.min(partitions, st.effectiveThreads());
@@ -104,8 +106,10 @@ public class DiffEngine {
                             req.partitionSink.accept("b", part, partDir.resolve("b-" + part + ".bin"));
                         }
                         merger.merge(partial);
-                        try { Files.deleteIfExists(partDir.resolve("a-" + part + ".bin")); Files.deleteIfExists(partDir.resolve("b-" + part + ".bin")); }
-                        catch (IOException ignored) { }
+                        try {
+                            for (String f : new String[]{"a-" + part + ".bin", "b-" + part + ".bin", "a-" + part + ".lines", "b-" + part + ".lines"})
+                                Files.deleteIfExists(partDir.resolve(f));
+                        } catch (IOException ignored) { }
                         synchronized (done) {
                             done[0]++;
                             if (total > 1) progress.accept("Diffed partition " + done[0] + "/" + total);
@@ -141,6 +145,12 @@ public class DiffEngine {
         CellComparer[] cmp;
         boolean[] numeric;
         Consolidator consA, consB;   // non-null when duplicate keys are consolidated
+        String[] names;
+        ColumnSpec[] specA, specB;   // raw reading of each compare column (null for row_count)
+        boolean[] scan;              // typed column: parse every raw row (parse errors, totals)
+        boolean[] sumMask;           // totals computed
+        boolean[] display;           // detail values shown in canonical form (non-default number format / value map)
+        boolean anyDisplay;
     }
 
     public static final String ROW_COUNT = "row_count";
@@ -160,7 +170,9 @@ public class DiffEngine {
         }
         Set<String> keys = new HashSet<>(cfg.keyColumns);
         List<CellComparer> cmps = new ArrayList<>();
+        List<ColumnRule> rules = new ArrayList<>();
         List<Integer> ia = new ArrayList<>(), ib = new ArrayList<>();
+        boolean cons = cfg.allowDuplicateKeys;
         for (int i = 0; i < hA.size(); i++) {
             String c = hA.get(i);
             if (keys.contains(c)) continue;
@@ -168,9 +180,12 @@ public class DiffEngine {
             if (r.type == ColumnRule.Type.IGNORE) { res.columnsIgnored.add(c); continue; }
             int j = hB.indexOf(c);
             if (j < 0) { res.columnsOnlyInA.add(c); continue; }
+            CellComparer raw = new CellComparer(cfg, r, c);   // validates the column's settings
             res.compareColumns.add(c);
-            res.columnRules.add(r.describe());
-            cmps.add(new CellComparer(r));
+            res.columnRules.add(raw.describe());
+            res.columnTypes.add(raw.type().name());
+            cmps.add(cons ? CellComparer.canonical(cfg, r) : raw);
+            rules.add(r);
             ia.add(i);
             ib.add(j);
         }
@@ -185,22 +200,46 @@ public class DiffEngine {
                 res.columnRules.set(i, res.columnRules.get(i) + " [" + cfg.ruleFor(res.compareColumns.get(i)).effectiveAggregate().name().toLowerCase() + "]");
             res.compareColumns.add(ROW_COUNT);
             res.columnRules.add("rows per key, exact");
-            cmps.add(new CellComparer(ColumnRule.of(ColumnRule.Type.NUMERIC)));
+            res.columnTypes.add(ColumnRule.Type.NUMERIC.name());
+            ColumnRule rc = ColumnRule.of(ColumnRule.Type.NUMERIC);
+            rc.rollup = ColumnRule.Rollup.NONE;
+            cmps.add(CellComparer.canonical(cfg, rc));
+            rules.add(rc);
             ia.add(hA.size());
             ib.add(hB.size());
             res.headersA.add(ROW_COUNT);
             res.headersB.add(ROW_COUNT);
-            l.consA = new Consolidator(hA, cfg);
-            l.consB = new Consolidator(hB, cfg);
+            l.consA = new Consolidator(hA, cfg, true);
+            l.consB = new Consolidator(hB, cfg, false);
         }
         l.n = cmps.size();
         l.cmp = cmps.toArray(new CellComparer[0]);
         l.idxA = ia.stream().mapToInt(Integer::intValue).toArray();
         l.idxB = ib.stream().mapToInt(Integer::intValue).toArray();
+        l.names = res.compareColumns.toArray(new String[0]);
         l.numeric = new boolean[l.n];
-        for (int i = 0; i < l.n; i++) l.numeric[i] = l.cmp[i].isNumeric();
+        l.scan = new boolean[l.n];
+        l.sumMask = new boolean[l.n];
+        l.display = new boolean[l.n];
+        l.specA = new ColumnSpec[l.n];
+        l.specB = new ColumnSpec[l.n];
+        int dataCols = cons ? l.n - 1 : l.n;      // row_count is synthetic: not in raw rows
+        for (int i = 0; i < l.n; i++) {
+            ColumnRule r = rules.get(i);
+            l.numeric[i] = l.cmp[i].isNumeric();
+            if (i >= dataCols) continue;
+            l.specA[i] = ColumnSpec.of(cfg, r, true);
+            l.specB[i] = ColumnSpec.of(cfg, r, false);
+            l.scan[i] = r.typedColumn();
+            l.sumMask[i] = r.effectiveRollup(l.names[i]) == ColumnRule.Rollup.SUM;
+            l.display[i] = !cons && (l.specA[i].nonDefaultNumberFormat() || l.specB[i].nonDefaultNumberFormat());
+            l.anyDisplay |= l.display[i];
+        }
         res.numeric = l.numeric;
+        res.rollupSum = l.sumMask.clone();
         res.mismatchesPerColumn = new long[l.n];
+        res.parseErrorsA = new long[l.n];
+        res.parseErrorsB = new long[l.n];
         res.totalsA = new BigDecimal[l.n];
         res.totalsB = new BigDecimal[l.n];
         return l;
@@ -282,18 +321,36 @@ public class DiffEngine {
         }
     }
 
-    private long partition(RowReader r, Path dir, String prefix, int partitions, int[] keyIdx, RowFilter filter) throws IOException {
-        long n = 0;
-        try (PartitionFiles.Writer w = new PartitionFiles.Writer(dir, prefix, partitions)) {
+    private long partition(RowReader r, Path dir, String prefix, int partitions, int[] keyIdx, RowFilter filter,
+                           DiffResult res, boolean sideA) throws IOException {
+        long n = 0, bad = 0, blank = 0;
+        int width = r.headers().size();
+        String side = sideA ? "baseline" : "testrun";
+        try (PartitionFiles.Writer w = new PartitionFiles.Writer(dir, prefix, partitions, true)) {
             String[] row;
             while ((row = r.next()) != null) {
                 String k = join(row, keyIdx);
                 if (filter != null && !filter.test(row, k)) continue;
-                w.write(partitionOf(k, partitions), row);
+                long line = r.lineNumber();
+                int f = r.lastFieldCount();
+                if (f >= 0 && f != width) {
+                    bad++;
+                    if (res.badRows.size() < DiffResult.MAX_SAMPLES) res.badRows.add(new DiffResult.BadRow(side, line, f, width));
+                    else res.badRowsTruncated = true;
+                }
+                if (isBlankKey(k)) blank++;
+                w.write(partitionOf(k, partitions), row, line);
                 n++;
             }
         }
+        if (sideA) { res.badRowsA = bad; res.blankKeysA = blank; }
+        else { res.badRowsB = bad; res.blankKeysB = blank; }
         return n;
+    }
+
+    private static boolean isBlankKey(String k) {
+        for (int i = 0; i < k.length(); i++) if (k.charAt(i) != DiffResult.SEP) return false;
+        return true;
     }
 
     // ------------------------------------------------------------------ step 2: diff one partition
@@ -304,7 +361,11 @@ public class DiffEngine {
         List<DiffResult.RowDiff> diffRows = new ArrayList<>(), equalRows = new ArrayList<>();
         List<DiffResult.SideRow> onlyARows = new ArrayList<>(), onlyBRows = new ArrayList<>();
         Map<String, Integer> dupKeysA = new HashMap<>(), dupKeysB = new HashMap<>();
+        Map<String, long[]> dupLinesA = Map.of(), dupLinesB = Map.of();
         List<Map<String, DiffResult.GroupStats>> groups = new ArrayList<>();
+        long[] perrA, perrB;
+        List<DiffResult.ParseError> perrSamples = new ArrayList<>();
+        long matchedDup;
         int n;
 
         Partial(int n, int ng) {
@@ -313,6 +374,8 @@ public class DiffEngine {
             mism = new long[n];
             totA = new BigDecimal[n];
             totB = new BigDecimal[n];
+            perrA = new long[n];
+            perrB = new long[n];
         }
 
         DiffResult.GroupStats group(int gi, String g) {
@@ -327,34 +390,68 @@ public class DiffEngine {
     }
 
     /** One side of a partition: one row per key (first row, or the consolidated row when duplicates are allowed). */
-    private LinkedHashMap<String, String[]> load(Path file, int[] keyIdx, int[] valIdx, int[][] groupIdx, boolean[] numeric,
-                                                 Consolidator cons, BigDecimal[] totals, Map<String, Integer> dupKeys,
-                                                 long[] dupCount, Partial out, boolean sideA) throws IOException {
+    private LinkedHashMap<String, String[]> load(Path file, Layout l, boolean sideA, Partial out) throws IOException {
+        int[] keyIdx = sideA ? l.keyA : l.keyB, valIdx = sideA ? l.idxA : l.idxB;
+        int[][] groupIdx = sideA ? l.groupA : l.groupB;
+        Consolidator cons = sideA ? l.consA : l.consB;
+        ColumnSpec[] specs = sideA ? l.specA : l.specB;
+        BigDecimal[] totals = sideA ? out.totA : out.totB;
+        long[] perr = sideA ? out.perrA : out.perrB;
+        Map<String, Integer> dupKeys = sideA ? out.dupKeysA : out.dupKeysB;
+        String side = sideA ? "baseline" : "testrun";
+        boolean anyScan = false;
+        for (boolean b : l.scan) anyScan |= b;
+
         LinkedHashMap<String, String[]> map = new LinkedHashMap<>();
         Map<String, List<String[]>> multi = cons == null ? null : new HashMap<>();
-        try (PartitionFiles.Reader r = new PartitionFiles.Reader(file)) {
+        long dups = 0;
+        try (PartitionFiles.Reader r = new PartitionFiles.Reader(file); PartitionFiles.LineReader lr = new PartitionFiles.LineReader(file)) {
             String[] row;
             while ((row = r.next()) != null) {
+                long line = lr.next();
                 String k = join(row, keyIdx);
                 String[] prev = map.putIfAbsent(k, row);
                 if (prev != null) {
-                    dupCount[0]++;
+                    dups++;
                     dupKeys.merge(k, 2, (a, b) -> a + 1);
-                    if (cons == null) continue;          // unique-key mode: first row wins
-                    multi.computeIfAbsent(k, x -> { List<String[]> l = new ArrayList<>(); l.add(prev); return l; }).add(row);
+                    if (cons == null) continue;          // unique-key mode: first row wins (key flagged DUPLICATE)
+                    multi.computeIfAbsent(k, x -> { List<String[]> li = new ArrayList<>(); li.add(prev); return li; }).add(row);
                 }
-                sum(totals, row, valIdx, numeric);        // totals over every raw row
-                for (int g = 0; g < groupIdx.length; g++) {
-                    DiffResult.GroupStats gs = out.group(g, join(row, groupIdx[g]));
-                    sum(sideA ? gs.totalsA : gs.totalsB, row, valIdx, numeric);
+                if (!anyScan) continue;
+                // typed columns: count values that do not parse; totals over every raw row
+                DiffResult.GroupStats[] gs = null;
+                for (int i = 0; i < valIdx.length; i++) {
+                    if (!l.scan[i]) continue;
+                    Object v = specs[i].parse(row[valIdx[i]]);
+                    if (v == ColumnSpec.ERROR) {
+                        perr[i]++;
+                        if (out.perrSamples.size() < DiffResult.MAX_SAMPLES)
+                            out.perrSamples.add(new DiffResult.ParseError(side, l.names[i], k.replace(DiffResult.SEP, '|'), line, row[valIdx[i]]));
+                    } else if (l.sumMask[i] && v instanceof BigDecimal d) {
+                        totals[i] = totals[i] == null ? d : totals[i].add(d);
+                        if (groupIdx.length > 0) {
+                            if (gs == null) {
+                                gs = new DiffResult.GroupStats[groupIdx.length];
+                                for (int g = 0; g < groupIdx.length; g++) gs[g] = out.group(g, join(row, groupIdx[g]));
+                            }
+                            for (DiffResult.GroupStats st : gs) {
+                                BigDecimal[] t = sideA ? st.totalsA : st.totalsB;
+                                t[i] = t[i] == null ? d : t[i].add(d);
+                            }
+                        }
+                    }
                 }
             }
         }
+        if (sideA) out.dupA = dups; else out.dupB = dups;
         if (cons != null) {
             for (var e : map.entrySet()) {
                 List<String[]> rows = multi.get(e.getKey());
                 e.setValue(cons.consolidate(rows == null ? List.<String[]>of(e.getValue()) : rows));
             }
+        } else if (!dupKeys.isEmpty()) {
+            Map<String, long[]> lines = dupLines(file, keyIdx, dupKeys);
+            if (sideA) out.dupLinesA = lines; else out.dupLinesB = lines;
         }
         for (String[] row : map.values()) {
             for (int g = 0; g < groupIdx.length; g++) {
@@ -366,34 +463,79 @@ public class DiffEngine {
         return map;
     }
 
+    static final int MAX_DUP_LINES = 20;
+
+    /** Second pass, only when a partition has duplicate keys in unique-key mode: the source lines of those rows. */
+    private static Map<String, long[]> dupLines(Path file, int[] keyIdx, Map<String, Integer> dupKeys) throws IOException {
+        Map<String, long[]> out = new HashMap<>();
+        int[] fill = new int[1];
+        try (PartitionFiles.Reader r = new PartitionFiles.Reader(file); PartitionFiles.LineReader lr = new PartitionFiles.LineReader(file)) {
+            String[] row;
+            while ((row = r.next()) != null) {
+                long line = lr.next();
+                String k = join(row, keyIdx);
+                Integer c = dupKeys.get(k);
+                if (c == null || line < 0) continue;
+                long[] a = out.computeIfAbsent(k, x -> {
+                    long[] z = new long[Math.min(c, MAX_DUP_LINES) + 1];   // last slot: fill count
+                    return z;
+                });
+                int used = (int) a[a.length - 1];
+                if (used < a.length - 1) { a[used] = line; a[a.length - 1] = used + 1; }
+            }
+        }
+        out.replaceAll((k, a) -> Arrays.copyOf(a, (int) a[a.length - 1]));
+        return out;
+    }
+
+    private static String[] display(String[] row, int[] idx, Layout l, boolean sideA) {
+        String[] out = pick(row, idx);
+        if (!l.anyDisplay) return out;
+        for (int i = 0; i < out.length; i++) {
+            if (!l.display[i]) continue;
+            Object v = (sideA ? l.specA : l.specB)[i].parse(out[i]);
+            if (v instanceof BigDecimal d) out[i] = BigDecimalUtil.plain(d);
+        }
+        return out;
+    }
+
+    /** Full side row with compare-column values in canonical form where the format is non-default. */
+    private static String[] displayRow(String[] row, Layout l, boolean sideA) {
+        if (!l.anyDisplay) return row;
+        String[] out = row.clone();
+        int[] idx = sideA ? l.idxA : l.idxB;
+        for (int i = 0; i < idx.length; i++) {
+            if (!l.display[i] || idx[i] >= out.length) continue;
+            Object v = (sideA ? l.specA : l.specB)[i].parse(out[idx[i]]);
+            if (v instanceof BigDecimal d) out[idx[i]] = BigDecimalUtil.plain(d);
+        }
+        return out;
+    }
+
     private Partial diffPartition(Path dir, int p, Layout l, EngineSettings st) {
         int ng = l.groupA.length;
         Partial out = new Partial(l.n, ng);
-        // row_count is synthetic: do not sum it into totals from raw rows
-        boolean[] sumMask = l.numeric.clone();
-        if (l.consA != null) sumMask[l.n - 1] = false;
+        boolean unique = l.consA == null;
         try {
-            long[] dA = new long[1], dB = new long[1];
-            Map<String, String[]> mapA = load(dir.resolve("a-" + p + ".bin"), l.keyA, l.idxA, l.groupA, sumMask, l.consA,
-                    out.totA, out.dupKeysA, dA, out, true);
-            Map<String, String[]> mapB = load(dir.resolve("b-" + p + ".bin"), l.keyB, l.idxB, l.groupB, sumMask, l.consB,
-                    out.totB, out.dupKeysB, dB, out, false);
-            out.dupA = dA[0];
-            out.dupB = dB[0];
+            Map<String, String[]> mapA = load(dir.resolve("a-" + p + ".bin"), l, true, out);
+            Map<String, String[]> mapB = load(dir.resolve("b-" + p + ".bin"), l, false, out);
+            boolean anyDup = unique && !(out.dupKeysA.isEmpty() && out.dupKeysB.isEmpty());
             int[] scratch = new int[l.n];
             for (var e : mapB.entrySet()) {
                 String k = e.getKey();
                 String[] row = e.getValue();
                 String[] gB = groupValues(row, l.groupB);
                 String[] a = mapA.remove(k);
+                boolean dup = anyDup && (out.dupKeysA.containsKey(k) || out.dupKeysB.containsKey(k));
                 if (a == null) {
                     out.onlyB++;
                     for (int g = 0; g < ng; g++) out.group(g, gB[g]).onlyB++;
                     if (out.onlyBRows.size() < st.maxDetailRows)
-                        out.onlyBRows.add(new DiffResult.SideRow(pick(row, l.keyB), gB, row));
+                        out.onlyBRows.add(new DiffResult.SideRow(pick(row, l.keyB), gB, displayRow(row, l, false), dup));
                     continue;
                 }
                 out.matched++;
+                if (dup) out.matchedDup++;
                 int nm = 0;
                 for (int i = 0; i < l.n; i++) {
                     if (!l.cmp[i].equal(a[l.idxA[i]], row[l.idxB[i]])) {
@@ -416,31 +558,25 @@ public class DiffEngine {
                     out.withDiffs++;
                     out.cellDiffs += nm;
                     if (out.diffRows.size() < st.maxDetailRows)
-                        out.diffRows.add(new DiffResult.RowDiff(pick(a, l.keyA), gA, gB, pick(a, l.idxA), pick(row, l.idxB),
-                                Arrays.copyOf(scratch, nm)));
+                        out.diffRows.add(new DiffResult.RowDiff(pick(a, l.keyA), gA, gB, display(a, l.idxA, l, true), display(row, l.idxB, l, false),
+                                Arrays.copyOf(scratch, nm), dup));
                 } else if (out.equalRows.size() < st.maxEqualRows) {
-                    out.equalRows.add(new DiffResult.RowDiff(pick(a, l.keyA), gA, gB, pick(a, l.idxA), pick(row, l.idxB), new int[0]));
+                    out.equalRows.add(new DiffResult.RowDiff(pick(a, l.keyA), gA, gB, display(a, l.idxA, l, true), display(row, l.idxB, l, false), new int[0], dup));
                 }
             }
-            for (String[] a : mapA.values()) {
+            for (var e : mapA.entrySet()) {
+                String[] a = e.getValue();
+                boolean dup = anyDup && out.dupKeysA.containsKey(e.getKey());
                 out.onlyA++;
                 String[] gA = groupValues(a, l.groupA);
                 for (int g = 0; g < ng; g++) out.group(g, gA[g]).onlyA++;
                 if (out.onlyARows.size() < st.maxDetailRows)
-                    out.onlyARows.add(new DiffResult.SideRow(pick(a, l.keyA), gA, a));
+                    out.onlyARows.add(new DiffResult.SideRow(pick(a, l.keyA), gA, displayRow(a, l, true), dup));
             }
         } catch (IOException e) {
             throw new UncheckedIOException(e);
         }
         return out;
-    }
-
-    private static void sum(BigDecimal[] tot, String[] row, int[] idx, boolean[] numeric) {
-        for (int i = 0; i < idx.length; i++) {
-            if (!numeric[i]) continue;
-            BigDecimal v = CellComparer.parse(row[idx[i]]);
-            if (v != null) tot[i] = tot[i] == null ? v : tot[i].add(v);
-        }
     }
 
     static void addAll(BigDecimal[] into, BigDecimal[] from) {
@@ -467,15 +603,22 @@ public class DiffEngine {
             r.onlyInA += p.onlyA;
             r.onlyInB += p.onlyB;
             r.cellDiffs += p.cellDiffs;
-            for (int i = 0; i < p.mism.length; i++) r.mismatchesPerColumn[i] += p.mism[i];
+            r.matchedDuplicateKeys += p.matchedDup;
+            for (int i = 0; i < p.mism.length; i++) {
+                r.mismatchesPerColumn[i] += p.mism[i];
+                r.parseErrorsA[i] += p.perrA[i];
+                r.parseErrorsB[i] += p.perrB[i];
+            }
+            r.parseErrorSamplesTruncated |= addCapped(r.parseErrorSamples, p.perrSamples, DiffResult.MAX_SAMPLES)
+                    || p.perrSamples.size() < DiffResult.sum(p.perrA) + DiffResult.sum(p.perrB);
             addAll(r.totalsA, p.totA);
             addAll(r.totalsB, p.totB);
             r.diffRowsTruncated |= addCapped(r.diffRows, p.diffRows, st.maxDetailRows) || p.diffRows.size() < p.withDiffs;
             r.equalRowsTruncated |= addCapped(r.equalRows, p.equalRows, st.maxEqualRows) || p.equalRows.size() < p.matched - p.withDiffs;
             r.onlyATruncated |= addCapped(r.onlyARows, p.onlyARows, st.maxDetailRows) || p.onlyARows.size() < p.onlyA;
             r.onlyBTruncated |= addCapped(r.onlyBRows, p.onlyBRows, st.maxDetailRows) || p.onlyBRows.size() < p.onlyB;
-            for (var e : p.dupKeysA.entrySet()) addDup("baseline", e.getKey(), e.getValue());
-            for (var e : p.dupKeysB.entrySet()) addDup("testrun", e.getKey(), e.getValue());
+            for (var e : p.dupKeysA.entrySet()) addDup("baseline", e.getKey(), e.getValue(), p.dupLinesA.get(e.getKey()));
+            for (var e : p.dupKeysB.entrySet()) addDup("testrun", e.getKey(), e.getValue(), p.dupLinesB.get(e.getKey()));
             for (int gi = 0; gi < p.groups.size(); gi++) {
                 Map<String, DiffResult.GroupStats> into = r.groups.get(gi);
                 for (var e : p.groups.get(gi).entrySet()) {
@@ -486,8 +629,9 @@ public class DiffEngine {
             }
         }
 
-        private void addDup(String side, String key, int count) {
-            if (r.duplicates.size() < MAX_DUP_KEYS) r.duplicates.add(new DiffResult.DuplicateKey(side, key.replace(DiffResult.SEP, '|'), count));
+        private void addDup(String side, String key, int count, long[] lines) {
+            if (r.duplicates.size() < MAX_DUP_KEYS)
+                r.duplicates.add(new DiffResult.DuplicateKey(side, key.replace(DiffResult.SEP, '|'), count, lines == null ? new long[0] : lines));
             else r.duplicatesTruncated = true;
         }
 

@@ -21,9 +21,28 @@ and Excel (.xlsx/.xls, pick the sheet). Baseline and test run can even be differ
 **Feed definition** (saved by name under *Saved feeds*, reusable next time):
 - name, delimiter, Excel sheet
 - primary key: one or more columns used to join A and B
-- per column: compare as **Text**, **Numeric** or **Ignore**
-  - numeric: absolute tolerance (0 = exact), % tolerance, round to N decimals, or ignore decimals (whole-number part only)
+- encoding: `auto` (default: UTF-8 / UTF-16 byte-order mark, else UTF-8 if valid, else windows-1252) or any charset
+  (`UTF-8`, `ISO-8859-1`, `windows-1252`, ...). A decode error names the file and line.
+- per column: compare as **Text**, **Numeric**, **Date**, **DateTime**, **Boolean** or **Ignore**
+  - numeric: absolute tolerance (0 = exact), % tolerance (of the baseline, or of max(|A|,|B|)), and with both set
+    `ANY` (within either, default) or `ALL` (within both); round to N decimals (`HALF_UP` default, `HALF_EVEN`, `DOWN`)
+    or ignore decimals (whole-number part only)
+  - number format, per feed and overridable per column: decimal separator `.` or `,`; thousands separator `,` `.`
+    space `'` or none (default: the other one of `,`/`.`; groups must have 3 digits, so `1,5` is never read as 15);
+    `(12.5)` = -12.5 and trailing `%` allowed (both switchable)
+  - nulls: blank and the null tokens (default `NULL`, `N/A`, `NaN`, case-insensitive, configurable) equal each other;
+    null vs 0 is a mismatch unless *null = 0* is on
+  - a value that does not parse is **never** silently matched: it equals only identical text, and it is counted per
+    column and side (*N unparseable values*, with sample cells and line numbers)
+  - date / datetime: input formats per column and per side (e.g. `yyyy-MM-dd` and `dd/MM/yyyy`, default ISO),
+    tolerance in days / seconds; time-zone offsets are normalised to UTC
+  - boolean: `Y/N`, `true/false`, `1/0`, `yes/no`, `T/F` (tokens configurable)
+  - value map applied before comparing, for both sides and/or one side (e.g. `AA-` → `AA`, legacy code → new code)
+  - totals (rollup): `SUM` or `NONE`; ratio-like names (`*_pct`, `*ratio`, `*rate`) default to `NONE`
   - text: case-insensitive, trim spaces
+- data quality, shown next to the diff status as `CLEAN` / `WARNINGS` / `ERRORS`: duplicate keys in unique-key mode
+  (the key is flagged DUPLICATE, with the source line numbers), rows with the wrong number of fields (listed by
+  line), blank keys, unparseable values
 - **Key is not unique**: rows sharing a key are consolidated into one row per key before comparing.
   A column with one distinct value stays a plain value; several values become a set `{x; y}` and the sets are compared.
   Numeric columns choose an aggregate (sum, average, min, max, set of values, first row). A `row_count` column

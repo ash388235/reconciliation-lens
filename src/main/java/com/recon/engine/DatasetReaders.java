@@ -7,7 +7,13 @@ import org.apache.poi.ss.usermodel.*;
 
 import java.io.BufferedReader;
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.Reader;
+import java.io.UncheckedIOException;
+import java.nio.charset.CharacterCodingException;
+import java.nio.charset.StandardCharsets;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.math.BigDecimal;
 import java.nio.charset.Charset;
 import java.nio.file.Files;
@@ -29,8 +35,9 @@ public final class DatasetReaders {
     public static RowReader open(Path file, String originalName, FeedConfig cfg) throws IOException {
         String name = originalName == null ? file.getFileName().toString() : originalName;
         if (isExcel(name)) return new ExcelReader(file, cfg.sheet);
-        String delim = resolveDelimiter(cfg.delimiter, file, cfg.encoding);
-        return new CsvReader(file, delim, cfg.encoding);
+        Charset cs = charsetFor(file, cfg.encoding);
+        String delim = resolveDelimiter(cfg.delimiter, file, cs.name());
+        return new CsvReader(file, name, delim, cs);
     }
 
     /** "auto"/blank -> sniffed from the header line; "tab"/"\t" -> TAB; "pipe" -> "|"; otherwise as given. */
@@ -46,8 +53,14 @@ public final class DatasetReaders {
                 default: return d;
             }
         }
-        try (BufferedReader r = Files.newBufferedReader(file, charset(encoding))) {
-            String line = r.readLine();
+        Charset cs = charsetFor(file, encoding);
+        try (BufferedReader r = Files.newBufferedReader(file, cs)) {
+            String line;
+            try {
+                line = r.readLine();
+            } catch (CharacterCodingException e) {
+                throw decodeError(file.getFileName().toString(), cs, 1, e);
+            }
             if (line == null) return ",";
             String best = ",";
             int bestCount = 0;
@@ -59,8 +72,79 @@ public final class DatasetReaders {
         }
     }
 
-    private static Charset charset(String enc) {
-        return Charset.forName(enc == null || enc.isBlank() ? "UTF-8" : enc);
+    // ------------------------------------------------------------------ encodings
+    private static final Map<String, Charset> DETECTED = new ConcurrentHashMap<>();
+
+    /**
+     * Charset for a text file. "auto" (or blank): UTF-8 / UTF-16 byte-order mark if present, else UTF-8 when every byte
+     * sequence in the file is valid UTF-8, else windows-1252 (a superset of ISO-8859-1 for printable characters).
+     * Aliases: "UTF-8 BOM", "latin-1", "cp1252".
+     */
+    public static Charset charsetFor(Path file, String encoding) throws IOException {
+        String e = encoding == null ? "" : encoding.trim();
+        String l = e.toLowerCase(Locale.ROOT).replace('_', '-');
+        switch (l) {
+            case "", "auto", "detect": return detect(file);
+            case "utf-8 bom", "utf-8-bom", "utf8-bom", "utf8bom", "utf-8bom": return StandardCharsets.UTF_8;
+            case "latin-1", "latin1": return StandardCharsets.ISO_8859_1;
+            case "cp1252", "windows1252", "win-1252", "ansi": return Charset.forName("windows-1252");
+            default:
+                try {
+                    return Charset.forName(e);
+                } catch (IllegalArgumentException x) {
+                    throw new IllegalArgumentException("Unknown encoding '" + encoding + "'. Use auto, UTF-8, ISO-8859-1, windows-1252 or UTF-16.");
+                }
+        }
+    }
+
+    static Charset detect(Path file) throws IOException {
+        String cacheKey = file.toAbsolutePath() + "|" + Files.size(file) + "|" + Files.getLastModifiedTime(file).toMillis();
+        Charset c = DETECTED.get(cacheKey);
+        if (c != null) return c;
+        c = sniff(file);
+        if (DETECTED.size() > 1000) DETECTED.clear();
+        DETECTED.put(cacheKey, c);
+        return c;
+    }
+
+    private static Charset sniff(Path file) throws IOException {
+        try (InputStream in = Files.newInputStream(file)) {
+            byte[] buf = new byte[1 << 16];
+            int n = in.readNBytes(buf, 0, 4);
+            if (n >= 3 && (buf[0] & 0xFF) == 0xEF && (buf[1] & 0xFF) == 0xBB && (buf[2] & 0xFF) == 0xBF) return StandardCharsets.UTF_8;
+            if (n >= 2 && (((buf[0] & 0xFF) == 0xFE && (buf[1] & 0xFF) == 0xFF) || ((buf[0] & 0xFF) == 0xFF && (buf[1] & 0xFF) == 0xFE)))
+                return StandardCharsets.UTF_16;
+            // validate UTF-8 over the whole file; ASCII bytes take the fast path
+            int pending = 0;       // continuation bytes still expected
+            int off = 0, len = n;
+            while (true) {
+                for (int i = off; i < len; i++) {
+                    int b = buf[i];
+                    if (pending > 0) {
+                        if ((b & 0xC0) != 0x80) return WINDOWS_1252;
+                        pending--;
+                    } else if (b >= 0) {
+                        // ASCII
+                    } else if ((b & 0xE0) == 0xC0) {
+                        if ((b & 0xFF) < 0xC2) return WINDOWS_1252;
+                        pending = 1;
+                    } else if ((b & 0xF0) == 0xE0) pending = 2;
+                    else if ((b & 0xF8) == 0xF0 && (b & 0xFF) <= 0xF4) pending = 3;
+                    else return WINDOWS_1252;
+                }
+                len = in.read(buf, 0, buf.length);
+                if (len < 0) break;
+                off = 0;
+            }
+            return pending == 0 ? StandardCharsets.UTF_8 : WINDOWS_1252;
+        }
+    }
+
+    private static final Charset WINDOWS_1252 = Charset.forName("windows-1252");
+
+    static IOException decodeError(String file, Charset cs, long line, CharacterCodingException e) {
+        return new IOException("Cannot read " + file + " as " + cs.name() + ": invalid byte sequence at or after line " + line
+                + ". Set the feed encoding to 'auto' or to the file's encoding (e.g. windows-1252 or ISO-8859-1).", e);
     }
 
     static String clean(String h) {
@@ -74,28 +158,62 @@ public final class DatasetReaders {
         private final CSVParser parser;
         private final Iterator<CSVRecord> it;
         private final List<String> headers = new ArrayList<>();
+        private final String fileName;
+        private final Charset cs;
+        private long line = -1, prevEnd = 0;
+        private int fields = -1;
 
-        CsvReader(Path file, String delimiter, String encoding) throws IOException {
-            Reader r = Files.newBufferedReader(file, charset(encoding));
+        CsvReader(Path file, String fileName, String delimiter, Charset cs) throws IOException {
+            this.fileName = fileName;
+            this.cs = cs;
+            Reader r = Files.newBufferedReader(file, cs);
             CSVFormat fmt = CSVFormat.DEFAULT.builder()
                     .setDelimiter(delimiter)
                     .setIgnoreEmptyLines(true)
                     .setIgnoreSurroundingSpaces(false)
                     .get();
-            parser = CSVParser.builder().setReader(r).setFormat(fmt).get();
+            try {
+                parser = CSVParser.builder().setReader(r).setFormat(fmt).get();
+            } catch (CharacterCodingException e) {
+                r.close();
+                throw decodeError(fileName, cs, 1, e);
+            }
             it = parser.iterator();
-            if (it.hasNext()) for (String h : it.next()) headers.add(clean(h));
+            CSVRecord h = nextRecord();
+            if (h != null) for (String x : h) headers.add(clean(x));
+        }
+
+        private CSVRecord nextRecord() throws IOException {
+            try {
+                if (!it.hasNext()) return null;
+                CSVRecord rec = it.next();
+                // the record starts on the line after the previous record ended (blank lines are skipped, rarely)
+                line = prevEnd + 1;
+                prevEnd = parser.getCurrentLineNumber();
+                return rec;
+            } catch (UncheckedIOException e) {
+                if (e.getCause() instanceof CharacterCodingException c) throw decodeError(fileName, cs, parser.getCurrentLineNumber() + 1, c);
+                throw e.getCause();
+            } catch (IllegalStateException e) {
+                if (e.getCause() instanceof CharacterCodingException c) throw decodeError(fileName, cs, parser.getCurrentLineNumber() + 1, c);
+                throw new IOException(fileName + " line " + (parser.getCurrentLineNumber() + 1) + ": " + e.getMessage(), e);
+            }
         }
 
         public List<String> headers() { return headers; }
 
-        public String[] next() {
-            if (!it.hasNext()) return null;
-            CSVRecord rec = it.next();
+        public String[] next() throws IOException {
+            CSVRecord rec = nextRecord();
+            if (rec == null) return null;
+            fields = rec.size();
             String[] row = new String[headers.size()];
-            for (int i = 0; i < row.length; i++) row[i] = i < rec.size() ? rec.get(i) : "";
+            for (int i = 0; i < row.length; i++) row[i] = i < fields ? rec.get(i) : "";
             return row;
         }
+
+        public long lineNumber() { return line; }
+        public int lastFieldCount() { return fields; }
+        public String charset() { return cs.name(); }
 
         public void close() throws IOException { parser.close(); }
     }
@@ -136,7 +254,13 @@ public final class DatasetReaders {
             if (c == null) return "";
             CellType t = c.getCellType() == CellType.FORMULA ? eval.evaluateFormulaCell(c) : c.getCellType();
             if (t == CellType.NUMERIC) {
-                if (DateUtil.isCellDateFormatted(c)) return fmt.formatCellValue(c, eval);
+                if (DateUtil.isCellDateFormatted(c)) {
+                    // typed, locale-independent: ISO date, or ISO date-time when there is a time part
+                    java.time.LocalDateTime dt = c.getLocalDateTimeCellValue();
+                    if (dt == null) return "";
+                    return dt.toLocalTime().equals(java.time.LocalTime.MIDNIGHT) ? dt.toLocalDate().toString()
+                            : java.time.format.DateTimeFormatter.ISO_LOCAL_DATE_TIME.format(dt);
+                }
                 // raw value, not the displayed (possibly rounded) format
                 return CellComparer.plain(BigDecimal.valueOf(c.getNumericCellValue()));
             }
@@ -146,11 +270,15 @@ public final class DatasetReaders {
             return "";
         }
 
+        private long line = -1;
+
         public List<String> headers() { return headers; }
+        public long lineNumber() { return line; }
 
         public String[] next() {
             while (rows.hasNext()) {
                 Row r = rows.next();
+                line = r.getRowNum() + 1L;
                 List<String> v = cells(r, headers.size());
                 if (v.stream().allMatch(String::isBlank)) continue;
                 return v.toArray(new String[0]);

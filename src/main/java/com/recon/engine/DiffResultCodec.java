@@ -14,17 +14,25 @@ import java.util.zip.GZIPOutputStream;
  */
 public final class DiffResultCodec {
     private static final int MAGIC = 0x52454344;   // "RECD"
-    private static final int VERSION = 1;
+    /** 1: initial. 2: data quality (parse errors, bad rows, blank keys, duplicate lines/flags), rollup, column types, encodings. */
+    static final int VERSION = 2;
 
     private DiffResultCodec() {}
 
     public static void write(DiffResult r, OutputStream raw) throws IOException {
+        write(r, raw, VERSION);
+    }
+
+    /** Writes an older format version (for compatibility tests). */
+    static void write(DiffResult r, OutputStream raw, int version) throws IOException {
+        if (version < 1 || version > VERSION) throw new IllegalArgumentException("version " + version);
+        final int ver = version;
         GZIPOutputStream gz = new GZIPOutputStream(raw, 1 << 16) {
             { def.setLevel(java.util.zip.Deflater.BEST_SPEED); }
         };
         DataOutputStream o = new DataOutputStream(new BufferedOutputStream(gz, 1 << 16));
         o.writeInt(MAGIC);
-        o.writeInt(VERSION);
+        o.writeInt(ver);
         str(o, r.feedName); str(o, r.baselineFile); str(o, r.testrunFile);
         strs(o, r.keyColumns);
         strs(o, r.groupingNames);
@@ -43,15 +51,18 @@ public final class DiffResultCodec {
         for (long v : r.mismatchesPerColumn) o.writeLong(v);
         decs(o, r.totalsA); decs(o, r.totalsB);
         o.writeInt(r.diffRows.size());
-        for (DiffResult.RowDiff d : r.diffRows) rowDiff(o, d);
+        for (DiffResult.RowDiff d : r.diffRows) rowDiff(o, d, ver);
         o.writeInt(r.equalRows.size());
-        for (DiffResult.RowDiff d : r.equalRows) rowDiff(o, d);
+        for (DiffResult.RowDiff d : r.equalRows) rowDiff(o, d, ver);
         o.writeInt(r.onlyARows.size());
-        for (DiffResult.SideRow s : r.onlyARows) sideRow(o, s);
+        for (DiffResult.SideRow s : r.onlyARows) sideRow(o, s, ver);
         o.writeInt(r.onlyBRows.size());
-        for (DiffResult.SideRow s : r.onlyBRows) sideRow(o, s);
+        for (DiffResult.SideRow s : r.onlyBRows) sideRow(o, s, ver);
         o.writeInt(r.duplicates.size());
-        for (DiffResult.DuplicateKey d : r.duplicates) { str(o, d.side()); str(o, d.key()); o.writeInt(d.count()); }
+        for (DiffResult.DuplicateKey d : r.duplicates) {
+            str(o, d.side()); str(o, d.key()); o.writeInt(d.count());
+            if (ver >= 2) longs(o, d.lines());
+        }
         for (boolean b : new boolean[]{r.diffRowsTruncated, r.equalRowsTruncated, r.onlyATruncated, r.onlyBTruncated, r.duplicatesTruncated})
             o.writeBoolean(b);
         o.writeInt(r.groups.size());
@@ -65,6 +76,23 @@ public final class DiffResultCodec {
             }
         }
         o.writeInt(r.partitions); o.writeInt(r.threads); o.writeLong(r.elapsedMs);
+        if (ver >= 2) {
+            bools(o, r.rollupSum);
+            strs(o, r.columnTypes);
+            longs(o, r.parseErrorsA); longs(o, r.parseErrorsB);
+            o.writeInt(r.parseErrorSamples.size());
+            for (DiffResult.ParseError e : r.parseErrorSamples) {
+                str(o, e.side()); str(o, e.column()); str(o, e.key()); o.writeLong(e.line()); str(o, e.value());
+            }
+            o.writeBoolean(r.parseErrorSamplesTruncated);
+            o.writeLong(r.badRowsA); o.writeLong(r.badRowsB);
+            o.writeInt(r.badRows.size());
+            for (DiffResult.BadRow b : r.badRows) { str(o, b.side()); o.writeLong(b.line()); o.writeInt(b.fields()); o.writeInt(b.expected()); }
+            o.writeBoolean(r.badRowsTruncated);
+            o.writeLong(r.blankKeysA); o.writeLong(r.blankKeysB);
+            o.writeLong(r.matchedDuplicateKeys);
+            str(o, r.encodingA); str(o, r.encodingB);
+        }
         o.writeInt(MAGIC);
         o.flush();
         gz.finish();
@@ -75,7 +103,7 @@ public final class DiffResultCodec {
         DataInputStream in = new DataInputStream(new BufferedInputStream(new GZIPInputStream(raw, 1 << 16), 1 << 16));
         if (in.readInt() != MAGIC) throw new IOException("Not a stored diff result");
         int v = in.readInt();
-        if (v != VERSION) throw new IOException("Unsupported stored diff result version " + v);
+        if (v < 1 || v > VERSION) throw new IOException("Unsupported stored diff result version " + v);
         DiffResult r = new DiffResult();
         r.feedName = str(in); r.baselineFile = str(in); r.testrunFile = str(in);
         r.keyColumns = strs(in);
@@ -96,13 +124,17 @@ public final class DiffResultCodec {
         r.mismatchesPerColumn = new long[in.readInt()];
         for (int i = 0; i < r.mismatchesPerColumn.length; i++) r.mismatchesPerColumn[i] = in.readLong();
         r.totalsA = decs(in); r.totalsB = decs(in);
-        r.diffRows = rowDiffs(in);
-        r.equalRows = rowDiffs(in);
-        r.onlyARows = sideRows(in);
-        r.onlyBRows = sideRows(in);
+        r.diffRows = rowDiffs(in, v);
+        r.equalRows = rowDiffs(in, v);
+        r.onlyARows = sideRows(in, v);
+        r.onlyBRows = sideRows(in, v);
         int nd = in.readInt();
         r.duplicates = new ArrayList<>(nd);
-        for (int i = 0; i < nd; i++) r.duplicates.add(new DiffResult.DuplicateKey(str(in), str(in), in.readInt()));
+        for (int i = 0; i < nd; i++) {
+            String side = str(in), key = str(in);
+            int count = in.readInt();
+            r.duplicates.add(new DiffResult.DuplicateKey(side, key, count, v >= 2 ? longs(in) : new long[0]));
+        }
         r.diffRowsTruncated = in.readBoolean(); r.equalRowsTruncated = in.readBoolean(); r.onlyATruncated = in.readBoolean();
         r.onlyBTruncated = in.readBoolean(); r.duplicatesTruncated = in.readBoolean();
         int gs = in.readInt();
@@ -121,6 +153,40 @@ public final class DiffResultCodec {
             r.groups.add(m);
         }
         r.partitions = in.readInt(); r.threads = in.readInt(); r.elapsedMs = in.readLong();
+        int nc = r.compareColumns.size();
+        if (v >= 2) {
+            r.rollupSum = bools(in);
+            r.columnTypes = strs(in);
+            r.parseErrorsA = longs(in); r.parseErrorsB = longs(in);
+            int ne = in.readInt();
+            r.parseErrorSamples = new ArrayList<>(ne);
+            for (int i = 0; i < ne; i++) {
+                String side = str(in), col = str(in), key = str(in);
+                long line = in.readLong();
+                r.parseErrorSamples.add(new DiffResult.ParseError(side, col, key, line, str(in)));
+            }
+            r.parseErrorSamplesTruncated = in.readBoolean();
+            r.badRowsA = in.readLong(); r.badRowsB = in.readLong();
+            int nb = in.readInt();
+            r.badRows = new ArrayList<>(nb);
+            for (int i = 0; i < nb; i++) {
+                String side = str(in);
+                long line = in.readLong();
+                int fields = in.readInt();
+                r.badRows.add(new DiffResult.BadRow(side, line, fields, in.readInt()));
+            }
+            r.badRowsTruncated = in.readBoolean();
+            r.blankKeysA = in.readLong(); r.blankKeysB = in.readLong();
+            r.matchedDuplicateKeys = in.readLong();
+            r.encodingA = str(in); r.encodingB = str(in);
+        } else {
+            // version 1: every numeric column was summed; no data-quality information was recorded
+            r.rollupSum = r.numeric.clone();
+            r.columnTypes = new ArrayList<>(nc);
+            for (int i = 0; i < nc; i++) r.columnTypes.add(i < r.numeric.length && r.numeric[i] ? "NUMERIC" : "TEXT");
+            r.parseErrorsA = new long[nc];
+            r.parseErrorsB = new long[nc];
+        }
         if (in.readInt() != MAGIC) throw new IOException("Stored diff result is truncated");
         return r;
     }
@@ -179,33 +245,63 @@ public final class DiffResultCodec {
         return a;
     }
 
-    private static void rowDiff(DataOutputStream o, DiffResult.RowDiff d) throws IOException {
+    private static void rowDiff(DataOutputStream o, DiffResult.RowDiff d, int ver) throws IOException {
         arr(o, d.keyValues()); arr(o, d.groupsA()); arr(o, d.groupsB()); arr(o, d.a()); arr(o, d.b());
         int[] m = d.mismatch();
         o.writeInt(m.length);
         for (int i : m) o.writeInt(i);
+        if (ver >= 2) o.writeBoolean(d.duplicate());
     }
 
-    private static List<DiffResult.RowDiff> rowDiffs(DataInputStream in) throws IOException {
+    private static List<DiffResult.RowDiff> rowDiffs(DataInputStream in, int ver) throws IOException {
         int n = in.readInt();
         List<DiffResult.RowDiff> l = new ArrayList<>(n);
         for (int i = 0; i < n; i++) {
             String[] k = arr(in), ga = arr(in), gb = arr(in), a = arr(in), b = arr(in);
             int[] m = new int[in.readInt()];
             for (int j = 0; j < m.length; j++) m[j] = in.readInt();
-            l.add(new DiffResult.RowDiff(k, ga, gb, a, b, m));
+            boolean dup = ver >= 2 && in.readBoolean();
+            l.add(new DiffResult.RowDiff(k, ga, gb, a, b, m, dup));
         }
         return l;
     }
 
-    private static void sideRow(DataOutputStream o, DiffResult.SideRow s) throws IOException {
+    private static void sideRow(DataOutputStream o, DiffResult.SideRow s, int ver) throws IOException {
         arr(o, s.keyValues()); arr(o, s.groups()); arr(o, s.row());
+        if (ver >= 2) o.writeBoolean(s.duplicate());
     }
 
-    private static List<DiffResult.SideRow> sideRows(DataInputStream in) throws IOException {
+    private static List<DiffResult.SideRow> sideRows(DataInputStream in, int ver) throws IOException {
         int n = in.readInt();
         List<DiffResult.SideRow> l = new ArrayList<>(n);
-        for (int i = 0; i < n; i++) l.add(new DiffResult.SideRow(arr(in), arr(in), arr(in)));
+        for (int i = 0; i < n; i++) {
+            String[] k = arr(in), g = arr(in), row = arr(in);
+            l.add(new DiffResult.SideRow(k, g, row, ver >= 2 && in.readBoolean()));
+        }
         return l;
+    }
+
+    private static void longs(DataOutputStream o, long[] a) throws IOException {
+        o.writeInt(a == null ? -1 : a.length);
+        if (a != null) for (long x : a) o.writeLong(x);
+    }
+
+    private static long[] longs(DataInputStream in) throws IOException {
+        int n = in.readInt();
+        long[] a = new long[Math.max(n, 0)];
+        for (int i = 0; i < a.length; i++) a[i] = in.readLong();
+        return a;
+    }
+
+    private static void bools(DataOutputStream o, boolean[] a) throws IOException {
+        o.writeInt(a == null ? -1 : a.length);
+        if (a != null) for (boolean x : a) o.writeBoolean(x);
+    }
+
+    private static boolean[] bools(DataInputStream in) throws IOException {
+        int n = in.readInt();
+        boolean[] a = new boolean[Math.max(n, 0)];
+        for (int i = 0; i < a.length; i++) a[i] = in.readBoolean();
+        return a;
     }
 }
