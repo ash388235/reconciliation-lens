@@ -17,8 +17,8 @@ Key facts behind the numbers:
   default 32 MB) and one partition per thread is held in memory. 2 GB of heap was enough for 10M rows.
   Memory grows with the **number of differences kept** for review (up to `recon.engine.max-detail-rows`,
   1M per category by default, roughly 1–2 GB of heap when full).
-- **Time is CPU-bound** and roughly linear in input bytes: about 20–25 MB/s of input (both sides) per vCPU
-  (10M × 18-column rows on 4 vCPU ≈ 45k rows/s per vCPU per side; 1M × 1000-column rows ≈ 1.1k rows/s per vCPU).
+- **Time is CPU-bound** and roughly linear in input bytes: narrow feeds: 10M × 18 columns on 4 vCPU ≈ 45k rows/s per vCPU per side
+  (~7 MB/s of input per vCPU); wide feeds: 1M × 1000 columns ≈ 1.1k rows/s per vCPU per side (~22 MB/s per vCPU).
 - **Disk:** scratch partitions ≈ 1× input size during the run; saved results + source-row index ≈ 0.25–0.5× input
   (set `recon.source-index=none` to skip the index if you don't need full-row lookups).
 
