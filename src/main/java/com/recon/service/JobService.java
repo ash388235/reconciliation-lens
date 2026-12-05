@@ -256,7 +256,40 @@ public class JobService {
         ReconJob old = get(id);
         if (!old.terminal()) throw new IllegalStateException("Reconciliation " + id + " is still " + old.status);
         ReconSetup copy = repo.copySetup(old.setup);
+        requireReusableSources(old, copy);
         return submit(copy, user);
+    }
+
+    /**
+     * Fails with a clear message when an input of setup (taken from job) cannot be read again: a local file that a
+     * CLI run registered under a temporary upload id (outside the uploads folder and recon.input-root), or an upload
+     * that is no longer on this server. Server paths and S3 locations are not checked here.
+     */
+    public void requireReusableSources(ReconJob job, ReconSetup setup) {
+        for (ReconSetup.Feed f : setup.feeds) {
+            ReconJob.FeedState fs = job == null ? null : job.feeds.get(f.id);
+            reusable(f, "baseline", f.baseline, fs == null ? null : fs.baseline);
+            reusable(f, "test run", f.testrun, fs == null ? null : fs.testrun);
+        }
+    }
+
+    private void reusable(ReconSetup.Feed f, String side, String ref, ReconJob.SourceInfo recorded) {
+        if (ref == null || ref.isBlank() || SourceResolver.isS3(ref) || SourceResolver.isPath(ref) || ref.contains("{")) return;
+        String location = recorded != null && ref.equals(recorded.ref) ? recorded.location : null;
+        boolean found = true;
+        try {
+            location = uploads.get(ref).location();
+        } catch (NoSuchElementException e) {
+            found = false;
+        }
+        boolean cliLocal = location != null && location.startsWith("file:") && !uploads.isAllowedLocal(Path.of(location.substring(5)));
+        String name = f.config != null && f.config.name != null ? f.config.name : f.id;
+        if (cliLocal)
+            throw new IllegalArgumentException("Feed " + name + " " + side + " (" + location.substring(5) + "): this input was a local file "
+                    + "uploaded by the CLI; give a server path (under recon.input-root) or S3 location");
+        if (!found)
+            throw new IllegalArgumentException("Feed " + name + " " + side + ": upload " + ref + " is no longer on this server; "
+                    + "give a server path or S3 location");
     }
 
     /**

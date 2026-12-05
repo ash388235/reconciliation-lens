@@ -54,7 +54,8 @@ public class TemplateService {
     public Template save(SaveRequest req) {
         if (req.name == null || req.name.isBlank()) throw new IllegalArgumentException("Template name is required");
         ReconSetup s = req.setup;
-        if (s == null && req.fromJob != null) s = jobs.get(req.fromJob).setup;
+        ReconJob from = null;
+        if (s == null && req.fromJob != null) s = (from = jobs.get(req.fromJob)).setup;
         if (s == null) throw new IllegalArgumentException("Give setup (a ReconSetup) or fromJob (a reconciliation id)");
         s = copy(s);
         s.normalise();
@@ -71,6 +72,7 @@ public class TemplateService {
                     if (side.equals("baseline")) f.baseline = v.trim(); else f.testrun = v.trim();
                 }
             }
+        if (from != null) jobs.requireReusableSources(from, s);   // e.g. local files of a CLI run: ask for paths now
         s.template = null;
         s.templateVersion = null;
         Template t = new Template();

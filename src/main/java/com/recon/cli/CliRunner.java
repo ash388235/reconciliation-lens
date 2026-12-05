@@ -218,7 +218,12 @@ public class CliRunner {
         return p;
     }
 
-    /** Local paths given on the command line are registered directly (no recon.input-root needed headless). */
+    /**
+     * Local paths given on the command line are read directly (no recon.input-root needed headless). A file under
+     * recon.input-root is recorded by its absolute path, so the job's setup can be re-run or saved as a template; any
+     * other local file is registered under a temporary upload id (a re-run or template of it then asks for a server
+     * path or S3 location).
+     */
     private void localFiles(ReconSetup s) throws Exception {
         for (ReconSetup.Feed f : s.feeds) {
             f.baseline = local(f.baseline);
@@ -236,6 +241,11 @@ public class CliRunner {
             return ref;                                   // an upload id
         }
         Path real = path.toRealPath();
+        try {
+            return uploads.allowedServerPath(real.toString()).toString();     // the server can read it: keep the path
+        } catch (IllegalArgumentException notUnderInputRoot) {
+            // fall through: a local file only this CLI process can read
+        }
         return uploads.register(real, real.getFileName().toString(), "file:" + real).id();
     }
 
