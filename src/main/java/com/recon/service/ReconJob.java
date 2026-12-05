@@ -198,4 +198,17 @@ public class ReconJob {
         m.put("diffedCount", fs.coveredValues());
         return m;
     }
+
+    /** Rough heap held by this job's loaded results (kept detail rows dominate). */
+    public long estimatedBytes() {
+        long total = 0;
+        synchronized (results) {
+            for (DiffResult r : results.values()) {
+                long kept = (long) r.diffRows.size() + r.equalRows.size() + r.onlyARows.size() + r.onlyBRows.size();
+                long perRow = r.detailRowBytes > 0 ? r.detailRowBytes : 2L * 60 * Math.max(1, r.compareColumns.size()) + 200;
+                total += kept * (perRow + 150);   // + index entry
+            }
+        }
+        return total;
+    }
 }

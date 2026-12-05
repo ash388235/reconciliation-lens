@@ -81,13 +81,33 @@ public class DiffEngine {
                 }
                 res.encodingA = ra.charset();
                 res.encodingB = rb.charset();
-                progress.accept("Partitioning baseline into " + partitions + " partition(s)");
-                res.rowsA = partition(ra, partDir, "a", partitions, lay.keyA, fA, res, true);
-                progress.accept("Partitioning test run (" + res.rowsA + " baseline rows read)");
-                res.rowsB = partition(rb, partDir, "b", partitions, lay.keyB, fB, res, false);
+                progress.accept("Partitioning baseline and test run into " + partitions + " partition(s)");
+                // both sides are read at the same time: reading/parsing is single-threaded per file and was the
+                // longest phase for wide feeds
+                final RowFilter ffA = fA;
+                java.util.concurrent.CompletableFuture<Long> sideA = java.util.concurrent.CompletableFuture.supplyAsync(() -> {
+                    try {
+                        return partition(ra, partDir, "a", partitions, lay.keyA, ffA, res, true);
+                    } catch (IOException e) {
+                        throw new UncheckedIOException(e);
+                    }
+                });
+                try {
+                    res.rowsB = partition(rb, partDir, "b", partitions, lay.keyB, fB, res, false);
+                } finally {
+                    try {
+                        res.rowsA = sideA.join();
+                    } catch (java.util.concurrent.CompletionException ce) {
+                        if (ce.getCause() instanceof UncheckedIOException u) throw u.getCause();
+                        if (ce.getCause() instanceof RuntimeException re) throw re;
+                        throw ce;
+                    }
+                    res.badRows.sort(Comparator.comparing(DiffResult.BadRow::side).thenComparingLong(DiffResult.BadRow::line));
+                }
             }
             res.partitions = partitions;
             res.threads = Math.min(partitions, st.effectiveThreads());
+            applyDetailBudget(lay, st, res, Files.size(req.baseline) + Files.size(req.testrun));
             progress.accept("Diffing " + res.rowsA + " vs " + res.rowsB + " rows in " + partitions
                     + " partition(s) on " + res.threads + " thread(s)");
 
@@ -137,6 +157,26 @@ public class DiffEngine {
         }
     }
 
+    /**
+     * Sizes the kept-detail caps to the heap. A kept row holds both sides' compare values as Strings, so its cost
+     * grows with the number of columns: ~1000-column trades cost ~100 KB per kept row, 100x an 18-column feed.
+     */
+    static void applyDetailBudget(Layout l, EngineSettings st, DiffResult res, long inputBytes) {
+        long rows = Math.max(1, res.rowsA + res.rowsB);
+        long avgLine = Math.max(16, inputBytes / rows);
+        int cells = l.n + l.keyA.length + 2 * l.groupA.length;
+        long perRow = 2L * (avgLine + 48L * cells) + 160;   // both sides: chars + String/array overhead
+        res.detailRowBytes = perRow;
+        long budget = st.detailBudgetBytes();
+        if (budget == Long.MAX_VALUE) return;
+        long detailRows = Math.max(1_000, budget * 4 / 5 / perRow);   // differences, added and removed rows share 80%
+        long equalRows = Math.max(100, budget / 5 / perRow);         // fully matching rows get 20%
+        l.detailLeft.set(detailRows);
+        l.equalLeft.set(equalRows);
+        res.detailRowBudget = detailRows;
+        res.equalRowBudget = equalRows;
+    }
+
     // ------------------------------------------------------------------ column layout
     static final class Layout {
         int n;
@@ -151,6 +191,12 @@ public class DiffEngine {
         boolean[] sumMask;           // totals computed
         boolean[] display;           // detail values shown in canonical form (non-default number format / value map)
         boolean anyDisplay;
+        // memory budget for kept detail rows, shared by all partitions of one run
+        java.util.concurrent.atomic.AtomicLong detailLeft = new java.util.concurrent.atomic.AtomicLong(Long.MAX_VALUE);
+        java.util.concurrent.atomic.AtomicLong equalLeft = new java.util.concurrent.atomic.AtomicLong(Long.MAX_VALUE);
+
+        boolean takeDetail() { return detailLeft.getAndDecrement() > 0; }
+        boolean takeEqual() { return equalLeft.getAndDecrement() > 0; }
     }
 
     public static final String ROW_COUNT = "row_count";
@@ -335,16 +381,20 @@ public class DiffEngine {
                 int f = r.lastFieldCount();
                 if (f >= 0 && f != width) {
                     bad++;
-                    if (res.badRows.size() < DiffResult.MAX_SAMPLES) res.badRows.add(new DiffResult.BadRow(side, line, f, width));
-                    else res.badRowsTruncated = true;
+                    synchronized (res) {
+                        if (res.badRows.size() < DiffResult.MAX_SAMPLES) res.badRows.add(new DiffResult.BadRow(side, line, f, width));
+                        else res.badRowsTruncated = true;
+                    }
                 }
                 if (isBlankKey(k)) blank++;
                 w.write(partitionOf(k, partitions), row, line);
                 n++;
             }
         }
-        if (sideA) { res.badRowsA = bad; res.blankKeysA = blank; }
-        else { res.badRowsB = bad; res.blankKeysB = blank; }
+        synchronized (res) {
+            if (sideA) { res.badRowsA = bad; res.blankKeysA = blank; }
+            else { res.badRowsB = bad; res.blankKeysB = blank; }
+        }
         return n;
     }
 
@@ -530,7 +580,7 @@ public class DiffEngine {
                 if (a == null) {
                     out.onlyB++;
                     for (int g = 0; g < ng; g++) out.group(g, gB[g]).onlyB++;
-                    if (out.onlyBRows.size() < st.maxDetailRows)
+                    if (out.onlyBRows.size() < st.maxDetailRows && l.takeDetail())
                         out.onlyBRows.add(new DiffResult.SideRow(pick(row, l.keyB), gB, displayRow(row, l, false), dup));
                     continue;
                 }
@@ -557,10 +607,10 @@ public class DiffEngine {
                 if (nm > 0) {
                     out.withDiffs++;
                     out.cellDiffs += nm;
-                    if (out.diffRows.size() < st.maxDetailRows)
+                    if (out.diffRows.size() < st.maxDetailRows && l.takeDetail())
                         out.diffRows.add(new DiffResult.RowDiff(pick(a, l.keyA), gA, gB, display(a, l.idxA, l, true), display(row, l.idxB, l, false),
                                 Arrays.copyOf(scratch, nm), dup));
-                } else if (out.equalRows.size() < st.maxEqualRows) {
+                } else if (out.equalRows.size() < st.maxEqualRows && l.takeEqual()) {
                     out.equalRows.add(new DiffResult.RowDiff(pick(a, l.keyA), gA, gB, display(a, l.idxA, l, true), display(row, l.idxB, l, false), new int[0], dup));
                 }
             }
@@ -570,7 +620,7 @@ public class DiffEngine {
                 out.onlyA++;
                 String[] gA = groupValues(a, l.groupA);
                 for (int g = 0; g < ng; g++) out.group(g, gA[g]).onlyA++;
-                if (out.onlyARows.size() < st.maxDetailRows)
+                if (out.onlyARows.size() < st.maxDetailRows && l.takeDetail())
                     out.onlyARows.add(new DiffResult.SideRow(pick(a, l.keyA), gA, displayRow(a, l, true), dup));
             }
         } catch (IOException e) {

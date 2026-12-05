@@ -15,7 +15,7 @@ import java.util.zip.GZIPOutputStream;
 public final class DiffResultCodec {
     private static final int MAGIC = 0x52454344;   // "RECD"
     /** 1: initial. 2: data quality (parse errors, bad rows, blank keys, duplicate lines/flags), rollup, column types, encodings. */
-    static final int VERSION = 2;
+    static final int VERSION = 3;
 
     private DiffResultCodec() {}
 
@@ -65,6 +65,7 @@ public final class DiffResultCodec {
         }
         for (boolean b : new boolean[]{r.diffRowsTruncated, r.equalRowsTruncated, r.onlyATruncated, r.onlyBTruncated, r.duplicatesTruncated})
             o.writeBoolean(b);
+        if (ver >= 3) { o.writeLong(r.detailRowBytes); o.writeLong(r.detailRowBudget); o.writeLong(r.equalRowBudget); }
         o.writeInt(r.groups.size());
         for (Map<String, DiffResult.GroupStats> m : r.groups) {
             o.writeInt(m.size());
@@ -137,6 +138,7 @@ public final class DiffResultCodec {
         }
         r.diffRowsTruncated = in.readBoolean(); r.equalRowsTruncated = in.readBoolean(); r.onlyATruncated = in.readBoolean();
         r.onlyBTruncated = in.readBoolean(); r.duplicatesTruncated = in.readBoolean();
+        if (v >= 3) { r.detailRowBytes = in.readLong(); r.detailRowBudget = in.readLong(); r.equalRowBudget = in.readLong(); }
         int gs = in.readInt();
         r.groups = new ArrayList<>(gs);
         for (int i = 0; i < gs; i++) {

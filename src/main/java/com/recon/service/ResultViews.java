@@ -66,6 +66,8 @@ public final class ResultViews {
             m.put("threads", r.threads);
             m.put("elapsedMs", r.elapsedMs);
             m.put("truncated", r.diffRowsTruncated || r.onlyATruncated || r.onlyBTruncated);
+            m.put("detailRowsKept", (long) r.diffRows.size() + r.onlyARows.size() + r.onlyBRows.size());
+            if (r.detailRowBudget > 0) m.put("detailRowBudget", r.detailRowBudget);
             mism = r.mismatchesPerColumn;
             tA = r.totalsA;
             tB = r.totalsB;

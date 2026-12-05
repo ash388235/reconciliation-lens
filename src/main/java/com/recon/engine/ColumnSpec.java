@@ -144,8 +144,34 @@ final class ColumnSpec {
         return isNullToken(s, st, en) ? NULL : ERROR;
     }
 
+    /** Fast path for the common plain form [-]digits[dec digits] with up to 18 digits; null otherwise. */
+    private BigDecimal plainDecimal(String s, int st, int en) {
+        int i = st;
+        boolean neg = false;
+        if (i < en && s.charAt(i) == '-') { neg = true; i++; }
+        if (i >= en || en - i > 19) return null;
+        long v = 0;
+        int digits = 0, scale = -1;
+        for (; i < en; i++) {
+            char c = s.charAt(i);
+            if (c >= '0' && c <= '9') {
+                v = v * 10 + (c - '0');
+                digits++;
+                if (scale >= 0) scale++;
+            } else if (c == dec && scale < 0) {
+                scale = 0;
+            } else {
+                return null;
+            }
+        }
+        if (digits == 0 || digits > 18 || scale == 0) return null;   // "5." and friends: general path decides
+        return BigDecimal.valueOf(neg ? -v : v, Math.max(0, scale));
+    }
+
     /** Strict parse of s[st,en) under this spec, or null. Thousands groups must have exactly 3 digits. */
     BigDecimal parseNumber(String s, int st, int en) {
+        BigDecimal fast = plainDecimal(s, st, en);
+        if (fast != null) return fast;
         boolean neg = false;
         if (paren && en - st > 2 && s.charAt(st) == '(' && s.charAt(en - 1) == ')') {
             neg = true;

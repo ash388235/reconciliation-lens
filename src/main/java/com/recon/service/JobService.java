@@ -37,6 +37,7 @@ public class JobService {
     private final Path workDir;
     private final EngineSettings settings = new EngineSettings();
     private final int cacheSize;
+    private final double cacheMemoryFraction;
     private final int listLimit;
     private final boolean keepSourceIndex;
     private final Duration staleAfter;
@@ -95,8 +96,10 @@ public class JobService {
                       @Value("${recon.engine.threads:0}") int threads,
                       @Value("${recon.engine.max-detail-rows:1000000}") int maxDetail,
                       @Value("${recon.engine.max-equal-rows:200000}") int maxEqual,
+                      @Value("${recon.engine.detail-memory-fraction:0.25}") double detailFraction,
                       @Value("${recon.max-jobs:20}") int maxJobs,
                       @Value("${recon.job-cache-size:0}") int cacheSize,
+                      @Value("${recon.job-cache-memory-fraction:0.5}") double cacheMemoryFraction,
                       @Value("${recon.job-list-limit:500}") int listLimit,
                       @Value("${recon.source-index:partitions}") String sourceIndex,
                       @Value("${recon.job-stale-seconds:120}") long staleSeconds,
@@ -110,7 +113,9 @@ public class JobService {
         settings.threads = threads;
         settings.maxDetailRows = maxDetail;
         settings.maxEqualRows = maxEqual;
+        settings.detailMemoryFraction = detailFraction;
         this.cacheSize = Math.max(1, cacheSize > 0 ? cacheSize : maxJobs);
+        this.cacheMemoryFraction = cacheMemoryFraction <= 0 ? 0.5 : cacheMemoryFraction;
         this.listLimit = Math.max(1, listLimit);
         this.keepSourceIndex = !"none".equalsIgnoreCase(sourceIndex);
         this.staleAfter = Duration.ofSeconds(Math.max(30, staleSeconds));
@@ -441,9 +446,14 @@ public class JobService {
         synchronized (loaded) {
             loaded.put(j.id, j);
             Iterator<ReconJob> it = loaded.values().iterator();
-            while (loaded.size() > cacheSize && it.hasNext()) {
+            // evict by count, and by memory: wide feeds can make one loaded job several GB
+            long budget = (long) (Runtime.getRuntime().maxMemory() * cacheMemoryFraction);
+            long used = 0;
+            for (ReconJob x : loaded.values()) used += x.estimatedBytes();
+            while ((loaded.size() > cacheSize || used > budget) && it.hasNext()) {
                 ReconJob old = it.next();
                 if (old == j || running.containsKey(old.id) || old.loader == null) continue;
+                used -= old.estimatedBytes();
                 it.remove();
                 drop.add(old);
             }

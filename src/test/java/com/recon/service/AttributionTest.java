@@ -32,7 +32,7 @@ class AttributionTest {
         SourceResolver resolver = new SourceResolver(uploads, new S3Access("", "", false), work);
         JobRepository repo = new JobRepository(new LocalDirResultStore(tmp.resolve("store" + declared)), json);
         JobService js = new JobService(new LocalDiffRunner(), uploads, resolver, repo, work,
-                32, 2, 1_000_000, 200_000, 20, 5, 500, "none", 120, 0);
+                32, 2, 1_000_000, 200_000, 0.25, 20, 5, 0.5, 500, "none", 120, 0);
         services.add(js);
         ReconSetup s = new DemoData(uploads, new FeedStore(work, json)).setup();
         if (!declared) for (ReconSetup.Link l : s.links) l.dependentColumns = null;

@@ -41,7 +41,7 @@ class ReviewTemplateAuditTest {
         ResultStore store = new LocalDirResultStore(tmp.resolve("store"));
         JobRepository repo = new JobRepository(store, json);
         JobService js = new JobService(new LocalDiffRunner(), uploads, resolver, repo, work,
-                32, 2, 1_000_000, 200_000, 20, 5, 500, "partitions", 120, 0);
+                32, 2, 1_000_000, 200_000, 0.25, 20, 5, 0.5, 500, "partitions", 120, 0);
         started.add(js);
         CurrentUser user = new CurrentUser(new SecurityProperties());
         AuditLog audit = new AuditLog(store, json, user);

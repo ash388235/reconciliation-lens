@@ -1178,7 +1178,8 @@ function schemaNote(s) {
   if (s.columnsOnlyInA && s.columnsOnlyInA.length) parts.push('Columns only in the baseline: ' + s.columnsOnlyInA.map(c => `<span class="chip">${esc(c)}</span>`).join(''));
   if (s.columnsOnlyInB && s.columnsOnlyInB.length) parts.push('Columns only in the test run: ' + s.columnsOnlyInB.map(c => `<span class="chip">${esc(c)}</span>`).join(''));
   if (s.columnsIgnored && s.columnsIgnored.length) parts.push('<span class="muted">Not compared:</span> ' + s.columnsIgnored.map(c => `<span class="chip">${esc(c)}</span>`).join(''));
-  if (s.truncated) parts.push('<b>Detail rows were capped</b> (counts are exact). Raise recon.engine.max-detail-rows to keep more.');
+  if (s.truncated) parts.push(`<b>Detail rows were capped</b> at ${fmtInt(s.detailRowsKept || 0)} kept rows (counts, totals and column statistics are exact; any row can still be looked up in the source). ` +
+    (s.detailRowBudget ? 'The cap came from the memory budget for this feed\'s width: give the server more heap or raise recon.engine.detail-memory-fraction.' : 'Raise recon.engine.max-detail-rows to keep more.'));
   if (s.groupsTotal > 200) parts.push(`<span class="muted">Scope has ${fmtInt(s.groupsTotal)} groups.</span>`);
   return parts.length ? `<div class="small" style="margin:-4px 0 10px">${parts.join(' &nbsp; ')}</div>` : '';
 }

@@ -34,7 +34,7 @@ class PersistenceAndOnDemandTest {
         SourceResolver resolver = new SourceResolver(uploads, s3, work);
         JobRepository repo = new JobRepository(new LocalDirResultStore(tmp.resolve("store")), json);
         JobService js = new JobService(new LocalDiffRunner(), uploads, resolver, repo, work,
-                32, 2, 1_000_000, 200_000, 20, 5, 500, sourceIndex, 120, 0);
+                32, 2, 1_000_000, 200_000, 0.25, 20, 5, 0.5, 500, sourceIndex, 120, 0);
         services.add(js);
         return new Node(js, new SourceLookup(repo, resolver, sourceCache), uploads, new FeedStore(work, json));
     }

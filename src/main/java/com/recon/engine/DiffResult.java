@@ -70,6 +70,8 @@ public class DiffResult {
     public List<SideRow> onlyBRows = new ArrayList<>();
     public List<DuplicateKey> duplicates = new ArrayList<>();
     public boolean diffRowsTruncated, equalRowsTruncated, onlyATruncated, onlyBTruncated, duplicatesTruncated;
+    /** Estimated heap per kept row and the row budgets that came from the detail-memory budget (0 = none). */
+    public long detailRowBytes, detailRowBudget, equalRowBudget;
 
     /** Per grouping: group value (columns joined by SEP) -> stats. */
     public List<Map<String, GroupStats>> groups = new ArrayList<>();
