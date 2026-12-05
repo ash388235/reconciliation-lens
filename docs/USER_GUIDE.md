@@ -23,14 +23,43 @@ The button at the right of the header shows your name and roles.
   Datasets diffed *on demand* have a dashed border and show how many keys were diffed so far. A *data errors /
   warnings* tag means the data-quality check found something (section 6).
 - **Headline measures**: total change of each measure of the top dataset. Click one to list the rows behind it.
-- **What changed and why**: the top dataset's change split into ranked **causes**, e.g. *Collateral COL0013: eligible
-  Y → N*, *Securities SEC0005: price 101.63 → 93.50 (via collateral COL0010, COL0023)*, *trades values changed with no
-  linked reference change (risk_weight_pct, rwa)*, *removed / added*, *moved P002 → P004*. The boxes above the list
-  reconcile the change: attributed to causes, not attributed (rounding / aggregation), and **still unexplained** (not
-  yet reviewed as expected or explained). Open a cause for the path it travelled, the rows it affects and buttons to
-  **Show these rows**, **Review this cause…**, explain the root row or see the impact of all changes of that reference data.
+- **What changed and why**: the top dataset's change split into ranked **causes** (section 3a), e.g. *Collateral
+  COL0013: eligible Y → N*, *Securities SEC0005: price 101.6274 → 93.4972 (via collateral COL0010)*, *Basel trades own
+  change (risk_weight_pct, rwa)*, *Securities SEC0005 … + own change (risk_weight_pct)* (a **Reference + own change**),
+  *removed / added*, *moved P002 → P004*. The boxes above the list reconcile the change: attributed to causes, not
+  attributed (rounding / aggregation), and **still unexplained** (not yet reviewed as expected or explained). Open a
+  cause for the path it travelled, the rows it affects and buttons to **Show these rows**, **Review this cause…**,
+  explain the root row or see the impact of all changes of that reference data.
+- **Shares are of the net change.** Causes can push in opposite directions, so one cause can be more than 100% of the
+  net change and the shares do not add up to 100%. When that happens a one-line note (with a tooltip) says so.
+- **Possible stale data** (red): a reference row changed its own values (e.g. collateral COL0021's haircut) but none of
+  the rows using it changed the columns that depend on it, so they may not have been recalculated. **Worth a check**
+  (blue, lower priority): the reference row only changed because of other reference data upstream, and its users did
+  not move; usually caps or floors. Each warning can be reviewed on its row (**Review this warning…**): Expected /
+  Explained dismiss it (the overview then just counts *N stale-data warnings reviewed*), Defect / Open keep it.
 - **Run details and input files**: who ran it, when, app version, template and version, and for every input file its
   location, size, modification time and SHA-256 (with a copy button).
+
+## 3a. How changes are attributed to causes
+
+A row is blamed on a changed reference row only when the reference change actually reached it:
+
+- Each lookup link (a trade → its collateral, a collateral → its security) has **dependent columns**: the columns of
+  the *from* row that are computed from the reference row (a trade's `collateral_value` depends on its collateral).
+  A trade whose collateral changed but whose `collateral_value` did not move is **not** blamed on the collateral; its
+  row page says so (*linked reference data changed too, but … is not the cause*). Set them in the wizard on the link
+  (*Columns … that depend on this reference*) or leave them empty: they are then inferred from the run (columns that
+  change in at least 80% of the rows whose reference row changed; same-named columns as a fallback).
+- Each dataset can have **calculated columns** (e.g. `rwa`, `ead`): they move with everything and are never counted as
+  the row's own change. Also inferred when not set.
+- Every changed row then gets one kind:
+  - **Reference data**: only dependent / calculated columns moved, and a changed reference row explains them.
+  - **Own change**: input columns of the row itself changed (e.g. `risk_weight_pct`) and no linked reference change
+    reached it. The cause is named by those columns, e.g. `OWN:risk_weight_pct,rwa`.
+  - **Reference + own change** (*mixed*): both happened on the same row. The change is shown in full on this cause,
+    not split between the parts. The row is explained when its reference root causes are reviewed **and** its own
+    change is (a review of the matching own-change cause, or of the row), or when this cause is reviewed as a whole.
+  - Removed, added, moved between groups, and **duplicate key** (section 6).
 
 ## 3. Drilling down
 
@@ -66,10 +95,20 @@ review supersedes the previous one and the history is kept (*History* on a row).
 Badges show the effective review of each row and cause (*Expected · cause* means it comes from the cause review), and
 counts like *3 of 10 unexplained*. The review bar and the "still unexplained" box update immediately.
 
+- **Explained via its children**: an aggregate row (a portfolio) with no review of its own counts as explained when every
+  child row with a difference (its trades) is expected or explained and the children's changes add up to its change
+  (within tolerance). Its badge says *via its explained child rows*. A review on the portfolio itself always wins.
+- One definition everywhere: *unexplained* = changed, removed, added or duplicate-key rows whose effective review is not
+  Expected or Explained. The review bar, the dataset cards, the reconciliation box and the CLI use the same count.
+- Click **Unexplained** on a dataset page (or the unexplained count on the overview) to list exactly those rows; the
+  **Review status** filter of the grid also shows not reviewed, defect, open, expected or explained rows, and
+  **Review all N rows in this view…** reviews the filtered rows.
+
 ## 5. Sign-off
 
 The **Review and sign-off** panel on the overview shows the state, who signed and the history. An approver can
-**Approve and lock** (asks for confirmation if differences are still unexplained) or **Reject** (comment required).
+**Approve and lock** (if differences are still unexplained, a dialog names how many rows and how much of the headline
+measure, e.g. *RWA +1,192,512.99 of +4,438,701.52 unexplained in Basel portfolio*) or **Reject** (comment required).
 An approved run is locked: reviews are disabled until an approver rejects it. With four-eyes on, the person who ran the
 reconciliation sees why they cannot sign it off.
 
@@ -77,9 +116,16 @@ reconciliation sees why they cannot sign it off.
 
 Each dataset gets a verdict, **CLEAN**, **WARNINGS** (duplicate keys in unique-key mode, blank keys) or **ERRORS**
 (rows with the wrong number of fields, unparseable values). The panel lists the encoding each file was read with,
-duplicate keys with their source line numbers, malformed rows, blank keys and unparseable values per column. Duplicate
-keys are flagged *duplicate* in the grid (only the first row of such a key is compared). Nothing is silently dropped or
-guessed.
+duplicate keys with their side (A / B) and source line numbers, malformed rows, blank keys, unparseable values per
+column and sample unparseable values (side, column, key, line, value). Nothing is silently dropped or guessed.
+
+- **Duplicate keys are issues.** In unique-key mode only the first row of a duplicated key is compared; the key shows
+  as *duplicate key* in the grid and in **All issues** (also when its first rows are equal), counts as unexplained until
+  reviewed, and is listed in the Excel export. Tick **Key is not unique** to consolidate such rows instead.
+- **Totals exclude unparseable values**, and say so: *⚠ 3 values excluded* next to the total of that column and on
+  the headline measure.
+- **CSV vs Excel**: typed numbers in an Excel sheet are read with the decimal separator of the column (or dataset), so a
+  European CSV (`101,25`, `;`-delimited, decimal separator `,`) compares cleanly against an Excel export of the same data.
 
 ## 7. Setting up a reconciliation
 
@@ -97,23 +143,57 @@ guessed.
 - **More…** on a column: per-column overrides of the above, totals (rollup SUM / none), date formats for both sides or
   each side, yes/no tokens, and **value maps** (`AA- => AA`, per side or both).
 - **Links**: suggested from matching column names; a dataset can link to several reference datasets (accounts,
-  securities, FX rates).
+  securities, FX rates). A lookup link (to the full key of the reference) has an optional **dependent columns** field
+  and each dataset with lookup links an optional **calculated columns** field (section 3a).
+- **First guesses** when files are added, listed in a *Guessed from the files* box so you can check them: technical
+  columns ignored (load_ts, run_id …); a business key (`<name>_id`, a trade / deal id, or identifiers such as account +
+  isin) rather than a technical row id such as `lot_id`, with a hint if the key is not unique in the sample; numbers
+  with a decimal comma (`101,25`, `1.234,50`) set the dataset's decimal separator to `,` (or per column when other
+  columns use a dot); a `;` delimiter without such values suggests checking the separator; dates and their formats
+  (`2026-11-28`, `28/11/2026`, `28.11.2026`); price / rate / ratio columns get *no total* (rollup none). With **Key is
+  not unique**, prices are averaged per key, and any column averaged (or min / max) per key has no total, so it is
+  never a headline measure.
 - **Edit rules and re-run** on a finished run reopens the wizard with the same files and settings.
 
 ## 8. Templates
 
-**Save as template** (admin) on a run stores its whole setup as a versioned template. On the template page:
+**Save as template** (admin) on a run stores its whole setup as a versioned template. The dialog asks, per dataset and
+side, for a **path pattern** such as `/nas/{date:yyyyMMdd}/trades_a.csv` or `s3://risk/{date}/trades_b.csv` (a path
+from this run with its date in it is pre-filled as a pattern); empty keeps this run's file. On the template page:
 
 - **Run this template**: pick a version, a run name and the date, and per file keep the template's source, upload a
   new file, or give a path with placeholders: `{date}`, `{date:yyyyMMdd}` or any `{param}` (you are asked for a value).
-- **Explanation rules**: reviews applied automatically to every new run, so only new differences remain unexplained.
-  Create one by ticking **Also save as a rule** when reviewing in a template run (approver or admin), or add one on
-  the template page (admin) by cause id (e.g. `OWN:risk_weight_pct,rwa`), root-cause key, row key or whole dataset.
-  Rule-made reviews carry a *rule* tag.
+- **Explanation rules**: reviews applied automatically to new runs, so only *new* differences remain unexplained.
+  - **From a review**: tick **Also save as a rule** when reviewing a row, several rows, a cause, a root cause or a
+    warning in a template run (approver or admin). The rule stores the **reviewed A and B values** of every row the
+    review covered (up to 10,000). In a later run a row gets the rule's status only if its difference is the same,
+    or within the **allowed drift** chosen in the dialog (± an amount or ± a % of the reviewed difference). A row the
+    rule targets whose difference changed is marked **Open** with *rule matched but the difference changed: …*, so a
+    changed quantity is never hidden by last month's review. Optional **expiry** date: an expired rule is skipped.
+  - **By hand** on the template page (admin): by cause id (e.g. `OWN:risk_weight_pct,rwa`), root-cause key, row key or
+    whole dataset, with a required **band** on a measure (e.g. rwa change between 0 and 5,000 per row) and optional
+    expiry. Rows outside the band are marked Open.
+  - When several rules match a row, a rule whose values match beats one whose difference changed, then the most
+    specific target wins (row / root cause / warning, then cause, then dataset). Rule-made reviews carry a *rule* tag,
+    and the run's audit trail records which rules applied to how many rows (RULE_APPLIED).
+  - Rules saved before reviewed values were kept (no values, no band) no longer approve anything: matching rows are
+    marked Open (*has no reviewed values*). Re-save them from a review.
 
 ## 9. Audit trail and history
 
 **Audit trail** lists every run, finished run (with file fingerprints), review, sign-off, template, rule and export,
 newest first; filter by run id or event type, expand *details*, or **Download CSV**. **Reconciliations** lists runs
 newest first with who ran them, the template and the sign-off state; admins can delete a run (the deletion is audited).
-Every view has an **Export to Excel** button for the dataset or scope on screen.
+Every view has an **Export to Excel** button for the dataset or scope on screen. The workbook is review evidence:
+numbers are real numbers; a cover sheet with the run, files (SHA-256), sign-off state and history, review counts and
+unexplained amounts; and per difference row its status, review, where the review came from (row / cause / root cause /
+dataset / children / rule), comment, ticket, reviewer, time, rule id and root cause. The download is made by the page
+itself, so with security off it is attributed to the name you set.
+
+## 10. CLI verdicts
+
+`--cli` runs write `summary.json` with one **verdict**: `MATCH` (no differences), `ALL_DIFFERENCES_EXPLAINED` (every
+difference reviewed, e.g. by template rules), `WITHIN_THRESHOLDS` (unexplained differences, but within the thresholds
+file; the reasons say which), or a failure: `FAIL_UNEXPLAINED`, `FAIL_THRESHOLD`, `FAIL_DATA_QUALITY` (exit code 1),
+`ERROR` (exit code 2). Data-quality findings fail the run unless the thresholds allow them:
+`{"allowDataQuality": "WARNINGS"}` (or `"ERRORS"`, or per dataset `{"trades": "WARNINGS", "*": "NONE"}`).

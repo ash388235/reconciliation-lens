@@ -59,7 +59,14 @@ Uploads are hashed (SHA-256) while they are written; the hash is recorded with e
 ## 3. Reconciliations (jobs)
 
 ### POST /api/jobs
-Body: `ReconSetup` (`name, feeds[{id, config, baseline, testrun, onDemand}], links[{id, from, to, fromColumns, toColumns, label}]`).
+Body: `ReconSetup` (`name, feeds[{id, config, baseline, testrun, onDemand, derivedColumns?}], links[{id, from, to, fromColumns, toColumns, label, dependentColumns?}]`).
+
+- `links[].dependentColumns` (lookup links only, i.e. `toColumns` = the key of `to`): columns of the `from` row
+  computed from the referenced row (a trade's `collateral_value` for its collateral). A row is attributed to a changed
+  referenced row only if one of them changed. Null = inferred per run: columns that change in at least 80% of the rows
+  whose referenced row changed (minus the link and key columns); if none, same-named columns.
+- `feeds[].derivedColumns`: columns calculated from the row's inputs and its references (`rwa`, `ead`); never
+  counted as the row's own change. Null = inferred: columns that change in at least 50% of the reference-driven rows.
 Sources: upload id, server path under `recon.input-root`, or `s3://bucket/key`. Role ANALYST. The caller is
 recorded as `runBy`. Returns the job (short form, below). `template`/`templateVersion` in the body are ignored (use
 template runs).
@@ -81,7 +88,7 @@ Full form.
 | `runBy` | x | x | who started it |
 | `appVersion` | x | x | version that ran it |
 | `template, templateVersion` | x | x | set for template runs, else null |
-| `feeds[]` | x | x | `id, name, keyColumns, status` (`MATCH`/`DIFF`/`ON_DEMAND`), on-demand info (`onDemand, diffedValues, diffedCount`) |
+| `feeds[]` | x | x | `id, name, keyColumns, status` (`MATCH`/`DIFF`/`ON_DEMAND`; an on-demand feed whose diffed rows all match is `ON_DEMAND`, never `MATCH`), on-demand info (`onDemand, diffedValues, diffedCount`) |
 | `feeds[].baseline`, `feeds[].testrun` | | x | SourceInfo: `ref, location, fileName, bytes, modified` (epoch ms), `modifiedAt` (ISO), `sha256` (hex, null if checksums are off) |
 | `feeds[].summary` | | x (DONE) | feed summary (section 4) including `review` |
 | `links[]` | x | x | links of the setup |
@@ -119,7 +126,12 @@ Params: `feed`, scope parameters. Fields:
 status, rowsA, rowsB, rowCountDiff, matchedKeys, matchedEqual, matchedWithDiffs, onlyInA, onlyInB, cellDiffs,
 columns[]` (`column, rule, numeric, mismatches, matchPct`, numeric columns with totals: `totalA, totalB, totalDiff,
 totalDiffPct`; engine fields such as `type`, `rollup`, `parseErrorsA/B` when present).
-Whole feed only: `duplicateKeysA, duplicateKeysB, partitions, threads, elapsedMs, truncated` and `dataQuality` (engine).
+Whole feed only: `duplicateKeysA, duplicateKeysB, matchedDuplicateKeys` (duplicated keys whose compared rows are
+equal; they are issues too), `partitions, threads, elapsedMs, truncated` and `dataQuality`: verdict, counts per side
+and `parseErrorSamples[{side (A/B), column, key, line, value}]`, `badRows[{side, line, fields, expected}]` (up to 200
+each, `parseErrorSamplesTruncated`, `badRowsTruncated`). Totals of a numeric column leave out unparseable values;
+`columns[].parseErrorsA/B` say how many. An on-demand feed's whole-feed summary has `status` `ON_DEMAND` and
+`partial: true` (it covers only the diffed keys).
 Scoped only: `groups` (display values, first 200), `groupsTotal`.
 
 **`review`** (new):
@@ -127,9 +139,9 @@ Scoped only: `groups` (display values, first 200), `groupsTotal`.
 | Field | |
 |---|---|
 | `EXPECTED, EXPLAINED, DEFECT, OPEN, UNREVIEWED` | rows with issues by effective review status |
-| `rowsWithIssues` | rows with a value difference or on one side only (stored rows) |
+| `rowsWithIssues` | rows with a value difference, on one side only, or with a duplicate key (stored rows) |
 | `explained` | rows whose effective status is EXPECTED or EXPLAINED |
-| `unexplained` | `rowsWithIssues - explained` |
+| `unexplained` | `rowsWithIssues - explained`; the one definition used by the UI, `/explain` reconciliation and the CLI |
 | `unexplainedDeltas` | `{column: "B-A sum"}` over unexplained rows, for columns whose rollup is SUM (ratio columns are left out) |
 | `truncated` | detail rows were capped, counts cover stored rows only |
 | `feedAnnotation` | FEED-level annotation (Effective, see section 5) or null |
@@ -137,7 +149,9 @@ Scoped only: `groups` (display values, first 200), `groupsTotal`.
 ### GET|POST /api/jobs/{id}/rows
 Params: `feed`, `tab` (`compare` default, `issues`, `onlyA`, `onlyB`, `dups`, `groups`), scope parameters,
 `filter` (compare tab: `diffs` default, `all`, `equal`), `column` (only rows where this column differs), `search`
-(text in key or values), `sort`, `page` (0-based), `size` (1..1000, default 50); for `tab=groups`: `grouping`.
+(text in key or values), `sort`, `page` (0-based), `size` (1..1000, default 50); for `tab=groups`: `grouping`;
+`review`: only rows with issues whose effective review is `unexplained` (not EXPECTED / EXPLAINED), `UNREVIEWED`,
+`EXPECTED`, `EXPLAINED`, `DEFECT` or `OPEN`.
 
 Response (all tabs except `groups`): `total, page, size, keyColumns, columns[{name, numeric, rule}], headersA,
 headersB, rows[], truncated`; `tab=onlyA|onlyB` also `headers` (that side's headers, as before).
@@ -150,7 +164,8 @@ Row:
 |---|---|
 | `key` | key values |
 | `rawKey` | raw key |
-| `status` | `MATCH` \| `DIFF` \| `ONLY_A` \| `ONLY_B` |
+| `status` | `MATCH` \| `DIFF` \| `ONLY_A` \| `ONLY_B` \| `DUPLICATE` (duplicated key whose compared rows are equal) |
+| `duplicate` | true when the key is duplicated on a side (only the first row of each side is compared) |
 | `cells[]` | matched rows: one per `columns` entry: `a`, `b`, `m` (mismatch), numeric changes `d` (B-A) and `p` (%) |
 | `row`, `side` | one-sided rows: full row in that side's header order; `side` = `A` or `B` |
 | `links[]` | drill-down / drill-up links of this row (unchanged shape) |
@@ -160,7 +175,7 @@ Row:
 rowsB, matched, withDiffs, onlyA, onlyB, issues}]`. `sort` = `name` (default), `issues` (most rows with issues
 first), `rows` (largest first). `filter=all` includes groups without issues.
 
-`tab=dups`: `rows[{side, key, count}], total, truncated` plus layout fields.
+`tab=dups`: `rows[{side ("A" | "B"), key, count, lines[] (source line numbers)}], total, truncated` plus layout fields.
 
 ### GET /api/jobs/{id}/row?feed=&key=
 One row by raw key (diffs an on-demand feed for it if needed). 404 if the key is not among stored rows.
@@ -181,7 +196,20 @@ Root-cause attribution. Params: `feed`, and one of:
 `measure` (optional): numeric column to rank drivers by (default: the changed column among rwa, capital, ead, ...).
 
 Top level: `feed, feedName, links[]`; row-level also `key, rawKey, status, changes[], deltas{}, annotation,
-rootCauses[] (chains), usedBy[]`; multi-row also `keys[]` (raw keys found) and `scopeRows`; on-demand info.
+rootCauses[] (chains), usedBy[], cause, unaffectedBy[]`; multi-row also `keys[]` (raw keys found) and `scopeRows`;
+on-demand info.
+
+- `cause` (row-level, changed rows): `{kind (REFERENCE_CHANGE | OWN_CHANGE | MIXED), driverId, ownInputColumns[],
+  rootCauses[], rootChanges[], label}`.
+- `unaffectedBy[]`: referenced rows that changed but did not reach this row (none of the link's dependent columns
+  moved): `{link, feed, feedName, key, rawKey, status, changes[], dependentColumns[]}`.
+- `usedBy[]` (rows referenced by other feeds): `{link, feed, label, rowsA, rowsB, changedReferencing (rows whose
+  dependent columns changed), changedReferencingAny, dependentColumns[], samples[{key, status, dependentChanged}],
+  warningLevel?, warning?, warningId?, warningReview?, warningDismissed?}`. A warning is raised when this row changed
+  and none of its users changed a dependent column: `warningLevel` `STALE` (the row changed its own values: users may
+  not have been recalculated) or `CHECK` (it only changed because of upstream reference data; usually caps / floors).
+  `warningId` = `STALE:<linkId>`; review it with a `WARNING` annotation (section 5); `warningDismissed` = reviewed
+  EXPECTED / EXPLAINED.
 
 `links[]` (one per outgoing link):
 
@@ -197,22 +225,26 @@ rootCauses[] (chains), usedBy[]`; multi-row also `keys[]` (raw keys found) and `
 
 `reconciliation`: `column`, `parentDelta` (row: that row's change; several rows: sum of their changes; whole feed:
 B total - A total of the parent feed), `explainedDelta` (sum of driver deltas), `unexplained` (parent -
-explained), `explainedPct`, and review: `reviewedDelta` (part of the change on rows whose effective status is
-EXPECTED/EXPLAINED), `unreviewedDelta` (parent - reviewed), `reviewedPct`.
+explained), `explainedPct`, and review: `reviewedDelta` (parent - the change of parent rows still unexplained;
+a parent row explained via its children counts), `unreviewedDelta` (parent - reviewed), `reviewedPct`,
+`childReviewedDelta` (sum over child rows reviewed EXPECTED / EXPLAINED).
 
 Driver:
 
 | Field | |
 |---|---|
-| `kind` | `REFERENCE_CHANGE`, `OWN_CHANGE`, `MOVED`, `ADDED`, `REMOVED` |
-| `driverId` | stable id of the bucket, used to annotate it: `REF:<root>+<root>` (roots `feed/displayKey`, sorted), `OWN:<col>,<col>`, `MOVED:<from>><to>`, `ADDED`, `REMOVED` |
+| `kind` | `REFERENCE_CHANGE` (only dependent / derived columns moved), `OWN_CHANGE` (own input columns moved, no reference reached the row), `MIXED` (both), `DUPLICATE` (duplicated key, compared rows equal), `MOVED`, `ADDED`, `REMOVED` |
+| `driverId` | stable id of the bucket, used to annotate it: `REF:<root>+<root>` (roots `feed/displayKey`, sorted), `OWN:<col>,<col>` (changed columns minus dependent columns of the links that reached the row), `MIXED:<roots>\|OWN:<own input cols>`, `MOVED:<from>><to>`, `ADDED`, `REMOVED`, `DUPLICATE` |
 | `label` | human readable: root causes with the path they travelled (`securities SEC0005: price 101.6 → 93.5 (via collateral COL0010)`), `Moved P002 → P004`, ... |
 | `count` | rows in the bucket |
 | `deltas` | `{column: sum of B-A}` |
 | `measureDelta` | delta of the ranking measure |
 | `ownColumns[]` | `{column, count}`: the rows' own changed columns in this bucket (REFERENCE_CHANGE buckets group by root cause only) |
 | `from`, `to` | MOVED only: link group value in A and in B (display) |
-| `rootCauses[]` | REFERENCE_CHANGE only: `{id, feed, feedName, key, rawKey}` of each root-cause row (annotate with type CAUSE) |
+| `rootCauses[]` | REFERENCE_CHANGE / MIXED: `{id, feed, feedName, key, rawKey}` of each root-cause row (annotate with type CAUSE) |
+| `rootChanges[]` | REFERENCE_CHANGE / MIXED: structured root changes `{id, feed, feedName, key, rawKey, status, changes[{column, a, b, delta?, pct?}], via[{feed, feedName, keys[]}]}` for formatting labels |
+| `ownInputColumns[]` | OWN_CHANGE / MIXED: the row's own input columns that changed (derived columns removed) |
+| `splitNote` | MIXED: the change is shown in full on this bucket, not split between reference and own parts |
 | `samples[]` | up to 25 key arrays |
 | `scope` | `{feed, keys[] (raw, up to 1000), total, truncated}`: open exactly these rows with `POST /rows {"feed": scope.feed, "keys": scope.keys, "tab": "issues"}` |
 | `chains[]` | sample cause chains (`label, steps[{feed, feedName, key, rawKey, status, changes}]`) |
@@ -222,11 +254,16 @@ Driver:
 MOVED drivers appear at whole-feed level too (rows whose link group differs between A and B); with a scope, only
 moves across the scope boundary (`Moved in from` / `Moved out to`).
 
-### GET /api/jobs/{id}/impact?feed=&limit= (unchanged)
+### GET /api/jobs/{id}/impact?feed=&limit=
+Changed rows of a reference feed with `usedBy[]` as in `/explain` (dependent columns, warning level and review).
 
 ### GET /api/jobs/{id}/export
-Params: `feed`, scope parameters. Excel workbook (Summary sheet now carries job id, run by, start/finish, app
-version, template, and per side the file, location, size, modified time and SHA-256). Audit event `EXPORT`.
+Params: `feed`, scope parameters. Excel workbook as review evidence: numeric cells are numbers; the Summary sheet
+carries job id, run by, start/finish, app version, template, per side the file, location, size, modified time and
+SHA-256, the sign-off state, by, at, comment and history, review counts and unexplained deltas; a Columns sheet with
+types and unparseable counts; Differences and Only-in sheets with `status, review, review via, comment, ticket,
+reviewed by, reviewed at, rule, root cause / driver, driver id` per row (duplicate-key rows included); Duplicate Keys
+with side A/B and source lines. Audit event `EXPORT` with the caller (`X-User` when security is off).
 
 ---
 
@@ -238,27 +275,44 @@ Annotation statuses: `EXPECTED`, `EXPLAINED`, `DEFECT`, `OPEN`. A row with an is
 2. the latest **DRIVER** annotation of its driver (`feed` + `driverId` as /explain computes it at whole-feed level);
 3. **CAUSE**: when every root cause of the row has a CAUSE annotation (`feed` + `key` of the root row, e.g.
    `securities` / `SEC0005`); DEFECT beats OPEN beats EXPLAINED beats EXPECTED. A changed row with no reference
-   cause is its own root, so a CAUSE annotation on it applies to it;
-4. the latest **FEED** annotation of its feed.
+   cause is its own root, so a CAUSE annotation on it applies to it. A **MIXED** row needs both parts: CAUSE
+   annotations on all its reference roots and its own part reviewed (a CAUSE annotation on the row itself, or a
+   DRIVER annotation `OWN:<cols>` whose columns minus derived columns equal the row's own input columns); the worse
+   status wins. A DRIVER annotation on its `MIXED:…` id covers it as a whole (step 2);
+4. **CHILDREN**: a row with no review of its own whose child rows (through its outgoing containment link, e.g. a
+   portfolio's trades) with issues are all EXPECTED / EXPLAINED, whose changed columns are all numeric, and whose
+   SUM measures equal the children's sum within max(column tolerance, 0.01 × children) gets the worst of the
+   children's statuses, `via: "CHILDREN"`;
+5. the latest **FEED** annotation of its feed.
+
+**WARNING** annotations (`feed`, `key` of the referenced row, `driver` = `warningId` e.g. `STALE:trades__collateral`)
+review a stale-data warning only; they do not change the row's own status.
 
 `unexplained` = rows with issues whose effective status is not EXPECTED or EXPLAINED.
 
-Effective (the `annotation` field of rows and drivers): `status, via` (`ROW`/`DRIVER`/`CAUSE`/`FEED`), `id,
+Effective (the `annotation` field of rows and drivers): `status, via` (`ROW`/`DRIVER`/`CAUSE`/`CHILDREN`/`FEED`/`WARNING`), `id,
 comment, ticket, author, at`, `ruleId` (if created by a template rule).
 
 ### POST /api/jobs/{id}/annotations
 Role ANALYST. Job must be DONE and not approved (409 when approved). Body:
 
 ```json
-{"type": "ROW|CAUSE|DRIVER|FEED", "feed": "trades", "key": "<rawKey>", "driver": "<driverId>",
+{"type": "ROW|CAUSE|DRIVER|FEED|WARNING", "feed": "trades", "key": "<rawKey>", "driver": "<driverId>",
  "keys": ["<rawKey>", "..."], "status": "EXPECTED", "comment": "why", "ticket": "JIRA-123",
- "saveAsRule": false, "template": "<name>"}
+ "saveAsRule": false, "template": "<name>", "band": {"abs": 100, "pct": 2}, "expires": "2027-03-31"}
 ```
 or with `"target": {"type", "feed", "key", "driver"}` instead of the flat fields. `type` defaults to DRIVER if
 `driver` is set, ROW if `key` is set, else FEED. `keys` annotates many rows at once (one annotation each, max 10000).
 `comment` is required except for OPEN. ROW / CAUSE keys must exist (404 otherwise).
-`saveAsRule=true` (role APPROVER or ADMIN) also saves the annotation as an explanation rule on `template`
-(default: the job's template) so it is applied to future runs.
+`saveAsRule=true` (role APPROVER or ADMIN) also saves each created annotation as an explanation rule on `template`
+(default: the job's template), with the reviewed values of the rows it covers (also for `keys`), the optional
+`band` (allowed drift of each row's difference: `abs` and / or `pct` of the reviewed difference) and `expires`
+(yyyy-MM-dd). See section 6 for how rules apply.
+
+### POST /api/jobs/{id}/annotations/{annotationId}/rule
+Role APPROVER. Saves an existing annotation of this job as a template rule. Body (all optional):
+`{"template": "<name, default the job's template>", "band": {"abs": 0, "pct": 0}, "expires": "2027-03-31"}`.
+Returns the rule.
 
 Response: `{jobId, annotations: [created events], review: <job review>}`.
 
@@ -296,13 +350,13 @@ explanation rules. Storage: `<result-store>/_templates/t/<name>/v000001.json` (o
 | Method | Path | Body / params | Returns |
 |---|---|---|---|
 | GET | `/api/templates` | | `[{name, version (latest), versions[], savedBy, savedAt, comment, feeds[{id, name, baseline, testrun, onDemand}], rules (count)}]` |
-| POST | `/api/templates` | `{name, comment, setup}` or `{name, comment, fromJob: "<jobId>"}` (role ADMIN) | template summary; each save is a new version |
+| POST | `/api/templates` | `{name, comment, setup}` or `{name, comment, fromJob: "<jobId>"}`, optional `sources: {feedId: {baseline, testrun}}` (path patterns with placeholders, replacing the default sources) (role ADMIN) | template summary; each save is a new version |
 | GET | `/api/templates/{name}?version=` | | `{name, version, savedBy, savedAt, comment, setup}` (latest by default) |
 | GET | `/api/templates/{name}/versions` | | `[{version, savedBy, savedAt, comment, feeds, links}]` newest first |
 | DELETE | `/api/templates/{name}` | (role ADMIN) | `{deleted}` |
 | POST | `/api/templates/{name}/run` | see below (role ANALYST) | job (short form) |
 | GET | `/api/templates/{name}/rules` | | rules |
-| POST | `/api/templates/{name}/rules` | `{target{type, feed, key?, driver?}, status (default EXPECTED), comment, ticket?}` (role ADMIN) | rule |
+| POST | `/api/templates/{name}/rules` | `{target{type, feed, key?, driver?}, status (default EXPECTED), comment, ticket?, measure, minDelta?, maxDelta?, expires?}` (role ADMIN); a hand-made rule needs a band on a measure (`measure` + `minDelta` and / or `maxDelta`, per row B-A) | rule |
 | DELETE | `/api/templates/{name}/rules/{ruleId}` | (role ADMIN) | `{deleted}` |
 
 Run body (all optional):
@@ -316,11 +370,23 @@ Feeds not listed keep the template's sources. Placeholders in any source referen
 today, `yyyy-MM-dd`), `{date:yyyyMMdd}` (any java.time pattern applied to the `date` param), `{anyParam}`. A
 placeholder without a value is a 400. The job records `template` and `templateVersion`.
 
-Rule: `id, target, status, comment, ticket, author, created, sourceJob`. One rule per target (saving again replaces
-it). When a template run finishes (before it is marked DONE), each matching rule creates an annotation with
-`author "rule:<ruleId>"`, `ruleId` and `template`: ROW / CAUSE rules when that key has an issue in the new run,
-FEED rules when the feed differs, DRIVER rules always (they only affect rows with that driver). Audit
-`RULE_APPLIED`.
+Rule: `id, target, status, comment, ticket, author, created, sourceJob, sourceAnnotation, rows {rawKey: {status,
+values {column: [A, B]}}}, band {abs?, pct?}, measure?, minDelta?, maxDelta?, expires?`. One rule per target (saving
+again replaces it).
+
+When a template run finishes (before it is marked DONE) the rules are applied **per row**, never as a blanket
+status: for each row with an issue that a rule targets (ROW / CAUSE / WARNING by key, DRIVER by the row's driver id,
+FEED for the whole feed),
+- a rule with reviewed `rows` matches when the row is in it and its difference is the same: identical A and B values,
+  or for numeric columns |new delta - reviewed delta| ≤ max(`band.abs`, `band.pct`% × |reviewed delta|);
+- a hand rule matches when the row's `measure` change lies within [`minDelta`, `maxDelta`];
+- a rule past `expires` is skipped; a legacy rule without values or band never matches.
+
+A matching rule annotates the row (ROW annotation, `author "rule:<ruleId>"`, `ruleId`, `template`) with its status.
+A targeted row that does not match is annotated `OPEN` with *Rule matched but the difference changed: …* (or *has
+no reviewed values*). When several rules target a row: a match beats a mismatch, then the most specific target wins
+(ROW / CAUSE / WARNING, then DRIVER, then FEED). Audit `RULE_APPLIED {template, applied[], rowsApplied,
+rowsDifferenceChanged, expired}`.
 
 ---
 
@@ -339,7 +405,7 @@ Event: `at, type, user, jobId?, node, details{}`. Types and details:
 | `ANNOTATION` | `annotationId, target, status, comment, ticket?, ruleId?` |
 | `SIGNOFF` | `decision, comment, runBy, unexplained` |
 | `RULE_SAVED` / `RULE_DELETED` | `template, rule` |
-| `RULE_APPLIED` | `template, applied[] (rule ids)` |
+| `RULE_APPLIED` | `template, applied[] (rule ids), rowsApplied, rowsDifferenceChanged, expired` |
 | `TEMPLATE_SAVED` | `template, version, comment, fromJob, setup` |
 | `TEMPLATE_DELETED` | `template, versions` |
 | `FEED_SAVED` / `FEED_DELETED` | `feed` |
@@ -408,9 +474,9 @@ Runs one reconciliation without the web server, using the same result store (the
 afterwards, and template rules apply). Local file paths are read directly. Writes `DIR/summary.json` and
 `DIR/<feed>.xlsx` per feed.
 
-Exit codes: `0` = match, or every difference explained (EXPECTED / EXPLAINED, e.g. by template rules) and no
-threshold breached; `1` = unexplained differences or a threshold breached; `2` = error (bad arguments, missing
-file, failed run).
+Exit codes: `0` = `MATCH`, `ALL_DIFFERENCES_EXPLAINED` (EXPECTED / EXPLAINED, e.g. by template rules) or
+`WITHIN_THRESHOLDS`; `1` = `FAIL_UNEXPLAINED`, `FAIL_THRESHOLD` or `FAIL_DATA_QUALITY`; `2` = `ERROR` (bad
+arguments, missing file, failed run).
 
 Thresholds file (all optional):
 ```json
@@ -420,7 +486,12 @@ Thresholds file (all optional):
  "maxAbsRowDelta": {"trades.rwa": 250000}}
 ```
 `maxUnexplainedRows` is a number or a map by feed id (`*` = default; default 0).
+`allowDataQuality`: `NONE` (default: duplicate keys, malformed rows or unparseable values fail the run),
+`WARNINGS` (allow WARNINGS verdicts), `ERRORS` / `ALL` (allow everything); a string or a map by feed id (`*` = default).
 
 `summary.json`: `startedAt, finishedAt, user, appVersion, jobId, name, template, templateVersion, status, runBy,
-rowsWithIssues, unexplained, thresholds, feeds[{id, name, onDemand, status, summary, review}], reasons[], verdict
-("MATCH" | "ALL_DIFFERENCES_EXPLAINED" | "UNEXPLAINED_DIFFERENCES" | "ERROR"), exitCode, error?`.
+rowsWithIssues, unexplained, thresholds, feeds[{id, name, onDemand, partial?, status, summary, review}], reasons[],
+failures[], verdict, exitCode, error?`. Verdicts: `MATCH` (no differences), `ALL_DIFFERENCES_EXPLAINED`,
+`WITHIN_THRESHOLDS` (unexplained differences within the thresholds; a reason line says so) → exit 0;
+`FAIL_UNEXPLAINED`, `FAIL_THRESHOLD`, `FAIL_DATA_QUALITY` → exit 1 (`failures[]` lists every failed check; the verdict
+is the first); `ERROR` → exit 2.

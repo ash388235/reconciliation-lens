@@ -9,6 +9,7 @@ and shows what changed. Built for risk / Basel regression checks: compare portfo
 Pick whichever fits your infrastructure. All of them start the same app on port 8080; open
 http://localhost:8080 and click **Run demo** for a sample Basel reconciliation
 (portfolio → trades → collateral → securities, with planted changes to find and explain).
+Another port: `--server.port=9090` (or `SERVER_PORT=9090`), e.g. `bin/recon.sh --server.port=9090`.
 
 **Docker**
 ```bash
@@ -25,8 +26,9 @@ A systemd unit is in `deploy/systemd/recon.service`.
 
 **Kubernetes / any cloud**: `deploy/k8s/recon.yaml` (stateless pods, results in S3, OIDC login, health probes).
 
-**Headless / CI**: `bin/recon.sh --cli --setup=my-recon.json --out=out/` exits 0 (no unexplained differences),
-1 (unexplained differences) or 2 (error). See "CLI / CI gating" below.
+**Headless / CI**: `bin/recon.sh --cli --setup=my-recon.json --out=out/` exits 0 (`MATCH`,
+`ALL_DIFFERENCES_EXPLAINED` or `WITHIN_THRESHOLDS`), 1 (`FAIL_UNEXPLAINED`, `FAIL_THRESHOLD`, `FAIL_DATA_QUALITY`) or
+2 (`ERROR`). See "CLI / CI gating" below.
 
 Settings can be given in `config/application.properties`, as `--recon.x=y` arguments, or as environment
 variables (`RECON_RESULT_STORE`, `RECON_SECURITY_MODE`, ...). See "Settings" below.
@@ -191,8 +193,10 @@ java -jar target/reconcile-app-0.1.0.jar --cli --template="Basel RWA" --param=da
 java -jar target/reconcile-app-0.1.0.jar --cli --setup=setup.json --source=trades=/data/a.csv,/data/b.csv \
      --thresholds=thresholds.json --out=out/
 ```
-Writes `out/summary.json` and an Excel report per feed. Exit code 0 = match or every difference explained,
-1 = unexplained differences or a threshold breached, 2 = error. See [docs/API.md](docs/API.md#10-cli--ci-gating).
+Writes `out/summary.json` (with a `verdict`) and an Excel report per feed. Exit code 0 = `MATCH`,
+`ALL_DIFFERENCES_EXPLAINED` or `WITHIN_THRESHOLDS` (unexplained rows within `maxUnexplainedRows` etc.);
+1 = `FAIL_UNEXPLAINED`, `FAIL_THRESHOLD` or `FAIL_DATA_QUALITY` (duplicate keys, malformed rows, unparseable values,
+unless allowed with `"allowDataQuality"`); 2 = `ERROR`. See [docs/API.md](docs/API.md#10-cli--ci-gating).
 
 ## Security and operations
 
