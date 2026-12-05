@@ -31,6 +31,11 @@ A systemd unit is in `deploy/systemd/recon.service`.
 Settings can be given in `config/application.properties`, as `--recon.x=y` arguments, or as environment
 variables (`RECON_RESULT_STORE`, `RECON_SECURITY_MODE`, ...). See "Settings" below.
 
+## User guide
+
+How to read a run, drill into causes, review differences, sign off, use templates and the audit trail:
+[docs/USER_GUIDE.md](docs/USER_GUIDE.md). UI end-to-end tests: [src/test/e2e/README.md](src/test/e2e/README.md).
+
 ## What it does
 
 **Inputs.** CSV, any delimited text file (comma, pipe, tab, semicolon, or any custom delimiter, or auto-detect)

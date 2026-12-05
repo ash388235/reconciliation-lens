@@ -13,13 +13,21 @@
   <a class="brand" href="#/history" aria-label="Reconcile home">Reconcile <span>baseline vs test run</span></a>
   <nav aria-label="Main">
     <a href="#/history" id="nav-history">Reconciliations</a>
-    <a href="#/new" id="nav-new">New reconciliation</a>
+    <a href="#/new" id="nav-new" data-role="ANALYST">New reconciliation</a>
+    <a href="#/templates" id="nav-templates">Templates</a>
     <a href="#/feeds" id="nav-feeds">Saved feeds</a>
-    <button class="btn ghost on-dark" id="btn-demo" type="button" title="Load sample Basel portfolio, trade, collateral and security feeds">Run demo</button>
+    <a href="#/audit" id="nav-audit">Audit trail</a>
+    <button class="btn ghost on-dark" id="btn-demo" type="button" data-role="ANALYST" title="Load sample Basel portfolio, trade, collateral and security feeds">Run demo</button>
+    <button class="userbtn" id="btn-user" type="button" aria-haspopup="dialog"><span id="user-name">…</span> <span id="user-roles" class="roles"></span></button>
   </nav>
 </header>
+<div id="authbar" class="authbar hide" role="alert"></div>
 <main id="app" tabindex="-1"></main>
 <div id="toast" role="status" aria-live="polite"></div>
+<dialog id="dlg" aria-labelledby="dlg-title"></dialog>
 <script src="app.js"></script>
+<script src="review.js"></script>
+<script src="setup.js"></script>
+<script src="admin.js"></script>
 </body>
 </html>

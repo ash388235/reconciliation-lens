@@ -1,0 +1,6 @@
+id,name,amount,trade_date,flag
+1,Café,100.5,01/11/2026,true
+2,Bob,250,02/11/2026,false
+3,Eve,300,03/11/2026,yes
+4,Dan,400,04/11/2026,no
+6,New,600,06/11/2026,Y

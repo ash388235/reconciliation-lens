@@ -51,6 +51,9 @@ function fmtP(p) {
 function pctOf(d, base) { return isNum(d) && isNum(base) && +base !== 0 ? 100 * d / Math.abs(base) : null; }
 const pretty = s => { if (!s) return ''; const t = String(s).replace(/_/g, ' '); return t.charAt(0).toUpperCase() + t.slice(1); };
 const dispKey = k => k == null ? '' : Array.isArray(k) ? k.join(' | ') : String(k).split(SEP).join(' | ');
+function fmtTime(t) { if (!t) return ''; const d = new Date(t); return isNaN(d) ? String(t) : d.toLocaleString(LOCALE, {year: 'numeric', month: 'short', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit'}); }
+function fmtDur(a, b) { const s = Math.max(0, (new Date(b) - new Date(a)) / 1000); return s < 60 ? s.toFixed(1) + ' s' : Math.floor(s / 60) + ' min ' + Math.round(s % 60) + ' s'; }
+function fmtBytes(n) { n = +n; if (!isFinite(n)) return ''; const u = ['B', 'KB', 'MB', 'GB', 'TB']; let i = 0; while (n >= 1024 && i < u.length - 1) { n /= 1024; i++; } return (i ? n.toLocaleString(LOCALE, {maximumFractionDigits: 1}) : fmtInt(n)) + ' ' + u[i]; }
 const plural = (n, one, many) => fmtInt(n) + ' ' + (+n === 1 ? one : (many || one + 's'));
 
 /**
@@ -80,16 +83,113 @@ function measureRank(c) {
 const MEASURE_NAMES = {rwa: 'RWA', ead: 'EAD', pse: 'PSE', mtm: 'MTM', pd: 'PD', lgd: 'LGD', el: 'EL'};
 const mName = c => MEASURE_NAMES[String(c).toLowerCase()] || pretty(c);
 
+// ---------------------------------------------------------------- who am I, roles
+/** /api/me: {user, roles[], authenticated, securityMode, fourEyes, appVersion}. Filled before the first route. */
+let ME = {user: 'anonymous', roles: ['VIEWER', 'ANALYST', 'APPROVER', 'ADMIN'], authenticated: false, securityMode: 'none', fourEyes: false};
+const NAME_KEY = 'recon.userName';
+const localName = () => { try { return (localStorage.getItem(NAME_KEY) || '').trim(); } catch { return ''; } };
+const can = role => (ME.roles || []).includes(role);
+const ROLE_TXT = {ANALYST: 'an analyst', APPROVER: 'an approver', ADMIN: 'an administrator', VIEWER: 'a viewer'};
+/** Attributes for a control that needs a role: disabled with an explanation when the user lacks it. */
+const needs = role => can(role) ? '' : `disabled title="Needs the ${esc(role)} role (you are ${esc(ME.user)})" aria-disabled="true"`;
+
 // ---------------------------------------------------------------- api
+class ApiError extends Error {
+  constructor(msg, status) { super(msg); this.status = status; }
+}
 async function api(path, opts = {}) {
-  const res = await fetch('/api' + path, opts);
+  const headers = {...(opts.headers || {})};
+  // security off: name the user for annotations and the audit trail (only when they chose a name)
+  if (ME.securityMode === 'none' && localName()) headers['X-User'] = localName();
+  const res = await fetch('/api' + path, {...opts, headers, credentials: 'same-origin'});
   const txt = await res.text();
   let body = null;
   try { body = txt ? JSON.parse(txt) : null; } catch { body = txt; }
-  if (!res.ok) throw new Error((body && body.error) || (typeof body === 'string' && body) || res.statusText);
+  if (!res.ok) {
+    let msg = (body && body.error) || (typeof body === 'string' && body.length < 300 && body) || res.statusText || ('HTTP ' + res.status);
+    if (res.status === 401) { msg = 'You are not signed in. ' + msg; showAuthBar(); }
+    else if (res.status === 403) msg = 'Not allowed: ' + msg;
+    else if (res.status === 409) msg = 'Locked: ' + msg;
+    throw new ApiError(msg, res.status);
+  }
   return body;
 }
 const postJson = (path, obj) => api(path, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(obj)});
+const delApi = path => api(path, {method: 'DELETE'});
+
+function showAuthBar() {
+  const bar = $('#authbar');
+  if (!bar || ME.securityMode === 'none') return;
+  bar.innerHTML = `<b>Sign-in needed.</b> This server requires a login (${esc(ME.securityMode)}).
+    ${ME.securityMode === 'basic' ? '<button type="button" class="btn small" id="signin">Sign in</button>' : 'Open the app through your company sign-in page (auth proxy).'}`;
+  bar.classList.remove('hide');
+  const b = $('#signin');
+  if (b) b.onclick = signIn;
+}
+/** Basic mode: a request that gets 401 with WWW-Authenticate makes the browser show its login dialog. */
+async function signIn() {
+  try {
+    const r = await fetch('/api/jobs?limit=1', {credentials: 'same-origin'});
+    if (r.ok) { await loadMe(); $('#authbar').classList.add('hide'); route(); }
+    else toast('Sign-in failed or was cancelled. Reload the page to try again.', true);
+  } catch (e) { toast(e.message, true); }
+}
+
+async function loadMe() {
+  try { ME = await api('/me'); } catch { /* keep defaults: old server */ }
+  if (ME.securityMode === 'none' && localName()) ME.user = localName();
+  renderUser();
+  return ME;
+}
+function renderUser() {
+  $('#user-name').textContent = ME.securityMode === 'none' ? (localName() || 'Set your name') : (ME.authenticated ? ME.user : 'Not signed in');
+  const shown = (ME.roles || []).filter(r => r !== 'VIEWER' || ME.roles.length === 1);
+  $('#user-roles').textContent = ME.securityMode === 'none' ? 'security off' : shown.map(r => r.toLowerCase()).join(', ') || 'no role';
+  $('#btn-user').title = ME.securityMode === 'none'
+    ? 'Security is off. Set the name recorded on your annotations, sign-offs and runs.'
+    : `Signed in as ${ME.user} (${(ME.roles || []).join(', ')}) · ${ME.securityMode} login${ME.fourEyes ? ' · four-eyes sign-off' : ''}`;
+  $$('[data-role]').forEach(el => el.classList.toggle('hide', !can(el.dataset.role)));
+}
+
+function userDialog() {
+  if (ME.securityMode !== 'none') {
+    openDialog(`<h2 id="dlg-title">Signed in</h2>
+      <dl class="kv"><dt>User</dt><dd>${esc(ME.user)}</dd><dt>Roles</dt><dd>${(ME.roles || []).map(r => `<span class="chip">${esc(r)}</span>`).join('') || 'none'}</dd>
+      <dt>Login</dt><dd>${esc(ME.securityMode)}</dd><dt>Sign-off</dt><dd>${ME.fourEyes ? 'four-eyes: whoever ran a reconciliation cannot sign it off' : 'any approver'}</dd>
+      <dt>Version</dt><dd>${esc(ME.appVersion || '')}</dd></dl>
+      <p class="small muted">To sign out of basic login, close the browser.</p>
+      <div class="dlg-actions"><button type="button" class="btn" data-close>Close</button></div>`);
+    return;
+  }
+  openDialog(`<form method="dialog" id="namef"><h2 id="dlg-title">Your name</h2>
+    <p class="small muted">Security is off on this server, so it cannot tell who you are. The name you enter is sent with your requests
+      and recorded on your annotations, sign-offs, runs and in the audit trail. It is kept in this browser only.</p>
+    <label class="f"><span>Name</span><input type="text" id="uname" value="${esc(localName())}" autocomplete="name" maxlength="80"></label>
+    <div class="dlg-actions"><button type="button" class="btn ghost" data-close>Cancel</button><button class="btn" type="submit">Save</button></div></form>`);
+  $('#namef').onsubmit = e => {
+    e.preventDefault();
+    try { localStorage.setItem(NAME_KEY, $('#uname').value.trim()); } catch { /* private mode */ }
+    closeDialog(); loadMe(); toast('Name saved');
+  };
+  $('#uname').focus();
+}
+
+// ---------------------------------------------------------------- dialog
+let dlgReturn = null;
+function openDialog(html, cls) {
+  const d = $('#dlg');
+  dlgReturn = document.activeElement;
+  d.className = cls || '';
+  d.innerHTML = html;
+  $$('[data-close]', d).forEach(b => b.onclick = () => closeDialog());
+  if (!d.open) d.showModal();
+  return d;
+}
+function closeDialog() {
+  const d = $('#dlg');
+  if (d.open) d.close();
+  if (dlgReturn && dlgReturn.focus) try { dlgReturn.focus(); } catch { /* gone */ }
+}
 function qs(obj) {
   const q = new URLSearchParams();
   for (const [k, v] of Object.entries(obj)) {
@@ -106,6 +206,7 @@ function toast(msg, err) {
   if (err) d.className = 'err';
   $('#toast').appendChild(d);
   setTimeout(() => d.remove(), err ? 9000 : 3500);
+  return d;
 }
 
 // ---------------------------------------------------------------- job cache & feed helpers
@@ -144,6 +245,15 @@ $('#btn-demo').onclick = async () => {
     location.hash = '#/job/' + j.id;
   } catch (e) { toast(e.message, true); }
 };
+$('#btn-user').onclick = userDialog;
+document.addEventListener('DOMContentLoaded', async () => {
+  await loadMe();
+  if (ME.securityMode !== 'none' && !ME.authenticated) {
+    // basic: the first protected call brings up the browser's login dialog; afterwards /me knows the user
+    try { const r = await fetch('/api/jobs', {credentials: 'same-origin'}); if (r.ok) await loadMe(); else showAuthBar(); } catch { showAuthBar(); }
+  }
+  route();
+});
 
 function parseHash() {
   const h = location.hash || '#/history';
@@ -154,17 +264,43 @@ function parseHash() {
 }
 
 function readTrail(q) {
-  try { const t = JSON.parse(q.get('t') || '[]'); return Array.isArray(t) ? t : []; } catch { return []; }
+  try {
+    const t = JSON.parse(q.get('t') || '[]');
+    if (!Array.isArray(t)) return [];
+    for (const n of t) if (n.ksid && !n.ks) { try { n.ks = JSON.parse(sessionStorage.getItem('recon.ks.' + n.ksid) || 'null') || undefined; } catch { /* gone */ } }
+    return t;
+  } catch { return []; }
+}
+
+/** Explicit key lists (e.g. the rows behind one cause) travel in the URL when short, else in sessionStorage. */
+function keysToUrl(keys) {
+  if (!keys || !keys.length) return {};
+  if (keys.length <= 20) return {ks: JSON.stringify(keys)};
+  const id = 'k' + Math.abs([...keys.join(SEP)].reduce((h, c) => (h * 31 + c.charCodeAt(0)) | 0, 7)).toString(36) + keys.length;
+  try { sessionStorage.setItem('recon.ks.' + id, JSON.stringify(keys)); } catch { /* full: fall back to inline */ return {ks: JSON.stringify(keys)}; }
+  return {ksid: id};
+}
+function keysFromUrl(q) {
+  try {
+    if (q.get('ks')) return JSON.parse(q.get('ks'));
+    if (q.get('ksid')) { const v = sessionStorage.getItem('recon.ks.' + q.get('ksid')); return v ? JSON.parse(v) : 'expired'; }
+  } catch { /* bad value */ }
+  return null;
 }
 
 function sameNode(a, b) {
   return a && b && a.v === b.v && a.f === b.f && (a.k || '') === (b.k || '') && (a.l || '') === (b.l || '')
-    && (a.d || '') === (b.d || '') && (a.g || []).join(SEP) === (b.g || []).join(SEP);
+    && (a.d || '') === (b.d || '') && (a.g || []).join(SEP) === (b.g || []).join(SEP)
+    && (a.l2 || '') === (b.l2 || '') && (a.g2 || []).join(SEP) === (b.g2 || []).join(SEP)
+    && (a.ks || []).join(SEP) === (b.ks || []).join(SEP);
 }
 
 function slimNode(n) {
   const c = {v: n.v, f: n.f};
   if (n.l) { c.l = n.l; c.d = n.d; c.g = n.g; }
+  if (n.l2) { c.l2 = n.l2; c.d2 = n.d2; c.g2 = n.g2; }
+  if (n.ks && n.ks.length) { const u = keysToUrl(n.ks); if (u.ksid) c.ksid = u.ksid; else c.ks = n.ks; }
+  else if (n.ksid) c.ksid = n.ksid;
   if (n.k) c.k = n.k;
   if (n.n) c.n = n.n;
   return c;
@@ -176,8 +312,10 @@ function nodeHash(jobId, node, trail) {
   if (node.v === 'row') return base + '/row/' + encodeURIComponent(node.f) + qs({k: node.k, m: node.m, t});
   if (node.v === 'impact') return base + '/impact/' + encodeURIComponent(node.f) + qs({t});
   const v = node.view || {};
+  const ks = node.ks && node.ks.length ? keysToUrl(node.ks) : node.ksid ? {ksid: node.ksid} : {};
   return base + '/feed/' + encodeURIComponent(node.f) + qs({link: node.l, dir: node.l ? node.d : null, g: node.l ? node.g : null,
-    n: node.n, tab: v.tab, filter: v.filter, col: v.col, q: v.q, sort: v.sort, page: v.page || null, size: v.size !== 50 ? v.size : null, cols: v.cols, t});
+    link2: node.l2, dir2: node.l2 ? node.d2 : null, g2: node.l2 ? node.g2 : null, ...ks,
+    n: node.n, tab: v.tab, filter: v.filter, col: v.col, q: v.q, sort: v.sort, page: v.page || null, size: v.size && v.size !== 50 ? v.size : null, cols: v.cols, t});
 }
 
 /** Hash for a page reached from the current page: the current page joins the trail (loops are cut). */
@@ -193,20 +331,27 @@ function go(node) { location.hash = hashFrom(node); }
 function route() {
   clearTimeout(pollTimer);
   renderSeq++;
+  if ($('#dlg').open) closeDialog();
   const {path, q} = parseHash();
   const top = path[0] || 'history';
   $$('nav a').forEach(a => a.classList.toggle('on', a.getAttribute('href') === '#/' + top || (top === 'job' && a.id === 'nav-history')
-    || (top === 'edit' && a.id === 'nav-new')));
+    || (top === 'edit' && a.id === 'nav-new') || (top === 'template' && a.id === 'nav-templates')));
   CUR = null; TRAIL = [];
   window.scrollTo(0, 0);
   if (top === 'job' && path[1]) {
     const jobId = path[1], view = path[2] || 'overview';
     TRAIL = readTrail(q);
     if (view === 'feed') {
-      CUR = {job: jobId, v: 'feed', f: path[3], l: q.get('link') || null, d: q.get('dir') || 'down', g: q.getAll('g'), n: q.get('n') || '',
+      CUR = {job: jobId, v: 'feed', f: path[3], l: q.get('link') || null, d: q.get('dir') || 'down', g: q.getAll('g'),
+        l2: q.get('link2') || null, d2: q.get('dir2') || 'down', g2: q.getAll('g2'), ks: keysFromUrl(q), n: q.get('n') || '',
         view: {tab: q.get('tab') || '', filter: q.get('filter') || '', col: q.get('col') || '', q: q.get('q') || '', sort: q.get('sort') || '',
           page: +(q.get('page') || 0), size: +(q.get('size') || 50), cols: q.get('cols') || ''}};
       if (!CUR.l) { CUR.g = []; CUR.d = null; }
+      if (!CUR.l2) { CUR.g2 = []; CUR.d2 = null; }
+      if (CUR.ks === 'expired') {
+        app.innerHTML = `<div class="panel">This list of rows was opened in another browser session and is no longer available. <a href="#/job/${esc(jobId)}">Back to the overview</a></div>`;
+        return;
+      }
       return withJob(jobId, showFeed);
     }
     if (view === 'row') { CUR = {job: jobId, v: 'row', f: path[3], k: q.get('k'), m: q.get('m') || null}; return withJob(jobId, showRow); }
@@ -215,15 +360,21 @@ function route() {
     return withJob(jobId, showOverview);
   }
   if (top === 'feeds') return showFeeds();
-  if (top === 'new') return showSetup(null);
-  if (top === 'edit' && path[1]) return showSetup(path[1]);
+  if (top === 'templates') return showTemplates();
+  if (top === 'template' && path[1]) return showTemplate(path[1], q);
+  if (top === 'audit') return showAudit(q);
+  if (top === 'new') return showSetup(null, q);
+  if (top === 'edit' && path[1]) return showSetup(path[1], q);
   return showHistory();
 }
 
 async function withJob(id, fn) {
   const seq = renderSeq;
   let j;
-  try { j = await loadJob(id); } catch (e) { app.innerHTML = `<div class="panel">Could not load reconciliation ${esc(id)}: ${esc(e.message)} <a href="#/history">Back to the list</a></div>`; return; }
+  try {
+    j = await loadJob(id);
+    if (j.status === 'DONE') await loadSignoff(j);
+  } catch (e) { app.innerHTML = `<div class="panel">Could not load reconciliation ${esc(id)}: ${esc(e.message)} <a href="#/history">Back to the list</a></div>`; return; }
   if (seq !== renderSeq) return;
   if (j.status !== 'DONE') return showProgress(j);
   app.innerHTML = '<div class="loading">Loading…</div>';
@@ -233,21 +384,29 @@ async function withJob(id, fn) {
 function showProgress(j) {
   app.innerHTML = `<div class="pagehead"><div><h1>${esc(j.name)} <span class="badge ${j.status}">${j.status}</span></h1>
       <div class="sub">${esc(j.message || '')}</div></div></div>
-    <div class="panel">${j.error ? `<div class="warnbox"><b>The reconciliation failed:</b> ${esc(j.error)}</div><p><a class="btn" href="#/edit/${esc(j.id)}">Fix the setup and re-run</a></p>` : '<p>Running. This page refreshes by itself.</p>'}
+    <div class="panel">${j.error ? `<div class="warnbox"><b>The reconciliation failed:</b> ${esc(j.error)}</div>${can('ANALYST') ? `<p><a class="btn" href="#/edit/${esc(j.id)}">Fix the setup and re-run</a></p>` : ''}` : '<p>Running. This page refreshes by itself.</p>'}
     <div class="log" aria-label="Run log">${esc((j.log || []).join('\n'))}</div></div>`;
   if (j.status !== 'FAILED') pollTimer = setTimeout(async () => { delete JOBS[j.id]; route(); }, 1000);
 }
 
 // ---------------------------------------------------------------- breadcrumbs
+function linkScopeText(job, n, l0, d, g0) {
+  const l = linkOf(job, l0);
+  const cols = l ? (d === 'up' ? l.fromColumns : l.toColumns) : [];
+  const g = g0.map(dispKey);
+  const gs = g.length > 3 ? g.slice(0, 3).join(', ') + ' +' + (g.length - 3) + ' more' : g.join(', ');
+  if (sameCols(cols, (feedOf(job, n.f) || {}).keyColumns)) return gs;
+  return cols.join('+') + ' = ' + gs;
+}
 function scopeText(job, n) {
   const fn = feedName(job, n.f);
-  if (!n.l || !n.g || !n.g.length) return fn;
-  const l = linkOf(job, n.l);
-  const cols = l ? (n.d === 'up' ? l.fromColumns : l.toColumns) : [];
-  const g = n.g.map(dispKey);
-  const gs = g.length > 3 ? g.slice(0, 3).join(', ') + ' +' + (g.length - 3) + ' more' : g.join(', ');
-  if (sameCols(cols, (feedOf(job, n.f) || {}).keyColumns)) return fn + ' ' + gs;
-  return fn + ' where ' + cols.join('+') + ' = ' + gs;
+  const parts = [];
+  if (n.l && n.g && n.g.length) parts.push(linkScopeText(job, n, n.l, n.d, n.g));
+  if (n.l2 && n.g2 && n.g2.length) parts.push(linkScopeText(job, n, n.l2, n.d2, n.g2));
+  if (!parts.length && !(n.ks && n.ks.length)) return fn;
+  if (n.ks && n.ks.length && !parts.length) return fn + (n.n ? '' : ' (' + plural(n.ks.length, 'selected row') + ')');
+  const simple = parts.length === 1 && !parts[0].includes('=');
+  return fn + (simple ? ' ' + parts[0] : ' where ' + parts.join(' and '));
 }
 function nodeLabel(job, n) {
   if (n.v === 'overview') return 'Overview';
@@ -278,14 +437,22 @@ function lineageHtml(job, opts = {}) {
   return `<div class="lineage ${opts.compact ? 'compact' : ''}" data-lineage style="${opts.compact ? '' : 'gap:74px'}">
     ${layers(job).map(layer => `<div class="layer">${layer.map(f => {
       const s = f.summary || {};
+      const od = f.status === 'ON_DEMAND' || f.onDemand;
+      const st = od ? 'ON_DEMAND' : (s.status || f.status || '');
       const changed = s.matchedWithDiffs || 0, rem = s.onlyInA || 0, add = s.onlyInB || 0;
-      return `<${opts.static ? 'div' : 'a'} class="node ${s.status || f.status || ''} ${cur === f.id ? 'cur' : ''}" data-node="${esc(f.id)}"
-          ${opts.static ? '' : `href="${esc(opts.hrefFor ? opts.hrefFor(f) : '#')}"`} aria-label="${esc(feedName(job, f.id))}: ${s.status === 'MATCH' ? 'matches' : `${changed} changed, ${rem} removed, ${add} added`}">
-        <div class="t"><span>${esc(feedName(job, f.id))}</span><span class="badge ${s.status || f.status}">${s.status || f.status || ''}</span></div>
-        <div class="k">key ${esc((f.keyColumns || []).join(' + '))}</div>
-        <div class="s"><span>Rows A / B</span><span>${fmtInt(s.rowsA)} / ${fmtInt(s.rowsB)}</span>
+      const dq = s.dataQuality && s.dataQuality.verdict && s.dataQuality.verdict !== 'CLEAN' ? s.dataQuality.verdict : '';
+      const rv = s.review;
+      const label = od ? `diffed on demand, ${fmtInt(f.diffedCount || 0)} keys so far` : s.status === 'MATCH' ? 'matches' : `${changed} changed, ${rem} removed, ${add} added`;
+      return `<${opts.static ? 'div' : 'a'} class="node ${st} ${cur === f.id ? 'cur' : ''}" data-node="${esc(f.id)}"
+          ${opts.static ? '' : `href="${esc(opts.hrefFor ? opts.hrefFor(f) : '#')}"`} aria-label="${esc(feedName(job, f.id))}: ${esc(label)}">
+        <div class="t"><span>${esc(feedName(job, f.id))}</span><span class="badge ${st}">${esc(st === 'ON_DEMAND' ? 'ON DEMAND' : st)}</span></div>
+        <div class="k">key ${esc((f.keyColumns || []).join(' + '))}${dq ? ` <span class="badge DQ-${dq}" title="Data quality">${dq === 'ERRORS' ? 'data errors' : 'data warnings'}</span>` : ''}</div>
+        ${od ? `<div class="s"><span>Diffed so far</span><span>${fmtInt(f.diffedCount || 0)} keys</span>
+          <span>Changed</span><span class="${changed ? 'worse' : ''}">${fmtInt(changed)}</span></div>`
+        : `<div class="s"><span>Rows A / B</span><span>${fmtInt(s.rowsA)} / ${fmtInt(s.rowsB)}</span>
           <span>Changed</span><span class="${changed ? 'worse' : ''}">${fmtInt(changed)}</span>
-          <span>Removed / added</span><span class="${rem + add ? 'worse' : ''}">${fmtInt(rem)} / ${fmtInt(add)}</span></div></${opts.static ? 'div' : 'a'}>`;
+          <span>Removed / added</span><span class="${rem + add ? 'worse' : ''}">${fmtInt(rem)} / ${fmtInt(add)}</span>
+          ${rv && rv.rowsWithIssues ? `<span>Unexplained</span><span class="${rv.unexplained ? 'warnc' : 'better'}">${fmtInt(rv.unexplained)} / ${fmtInt(rv.rowsWithIssues)}</span>` : ''}</div>`}</${opts.static ? 'div' : 'a'}>`;
     }).join('')}</div>`).join('')}</div>`;
 }
 
@@ -334,63 +501,70 @@ function changeList(changes, max = 6) {
   }).join('') + (changes.length > max ? `<div class="muted">+${changes.length - max} more</div>` : '');
 }
 
-function stepBox(job, st, cls = '') {
+function stepBox(job, st, cls = '', opts = {}) {
   const status = st.status === 'ONLY_A' ? '<span class="badge ONLY_A">removed in test run</span>' : st.status === 'ONLY_B' ? '<span class="badge ONLY_B">new in test run</span>' : '';
-  return `<div class="step ${cls}"><div class="f">${esc(st.feedName ? pretty(st.feedName) : feedName(job, st.feed))}</div>
+  const isRoot = cls.includes('root');
+  return `<div class="step ${cls}"><div class="f">${esc(st.feedName ? pretty(st.feedName) : feedName(job, st.feed))}${isRoot ? ' · root cause' : ''}</div>
     <a class="key" href="${esc(hashFrom({v: 'row', f: st.feed, k: st.rawKey}))}" title="Why did this change?">${esc(st.key)}</a> ${status}
-    <div class="ch">${changeList(st.changes)}</div></div>`;
+    <div class="ch">${changeList(st.changes)}</div>
+    ${isRoot && opts.annotate !== false ? `<div class="stepact">${annBadge(opts.annotation)}
+      <button type="button" class="btn link small" data-ann-cause="${esc(st.feed)}" data-ann-key="${esc(st.rawKey)}" data-ann-label="${esc(feedName(job, st.feed) + ' ' + st.key)}" ${annDisabled(job)}>Review this cause</button></div>` : ''}</div>`;
 }
 const linkArrow = txt => `<div class="link-arrow" aria-hidden="true"><b>→</b>${esc(txt || '')}</div>`;
 
-/** Short headline for a driver: the root cause(s), and where it came through. */
+/** Short headline for a driver, from the server's label and fields. */
 function driverHeadline(job, d, childName) {
-  if (d.kind === 'REFERENCE_CHANGE' && d.chains && d.chains.length) {
-    const roots = new Map(), via = new Map();
-    for (const ch of d.chains) {
-      const r = ch.steps[ch.steps.length - 1];
-      roots.set(r.feed + SEP + r.rawKey, r);
-      ch.steps.slice(0, -1).forEach(s => { if (!via.has(s.feed)) via.set(s.feed, new Set()); via.get(s.feed).add(s.key); });
-    }
-    const rootTxt = [...roots.values()].map(r => {
-      const what = r.status === 'ONLY_A' ? 'missing in test run' : r.status === 'ONLY_B' ? 'new in test run'
-        : ((r.changes || []).filter(c => !/adjusted_value|market_value/.test(c.column)).length ? r.changes.filter(c => !/adjusted_value|market_value/.test(c.column)) : (r.changes || [])).slice(0, 2)
-          .map(c => `${c.column} ${isNum(c.a) ? fmtN(c.a) : c.a} → ${isNum(c.b) ? fmtN(c.b) : c.b}${c.pct != null ? ' (' + fmtP(c.pct) + ')' : ''}`).join(', ');
-      return `${pretty(r.feedName)} ${r.key}: ${what}`;
-    }).join(' + ');
-    const viaTxt = [...via.entries()].map(([f, keys]) => `${feedName(job, f)} ${keys.size <= 3 ? [...keys].join(', ') : keys.size + ' rows'}`).join(' → ');
-    return {title: rootTxt, via: viaTxt};
+  if (d.kind === 'REFERENCE_CHANGE') {
+    const m = /^(.*?)( \(via (.*)\))?$/.exec(d.label || '');
+    const title = (m ? m[1] : d.label || '').replace(/^(\w+) /, (x, f) => pretty(feedOf(job, f) ? feedName(job, f) : f) + ' ');
+    return {title, via: m && m[3] ? m[3] : ''};
   }
   if (d.kind === 'REMOVED') return {title: `${childName} removed in the test run`};
   if (d.kind === 'ADDED') return {title: `${childName} added in the test run`};
-  if (d.kind === 'MOVED') return {title: d.label};
-  const m = /changed: (.*)$/.exec(d.label || '');
-  return {title: `${childName} values changed with no linked reference change`, fields: m ? m[1] : ''};
+  if (d.kind === 'MOVED') return {title: d.from != null && d.to != null ? `${childName} moved from ${dispKey(d.from)} to ${dispKey(d.to)}` : d.label};
+  return {title: `${childName} values changed with no linked reference change`};
 }
 const KIND_TXT = {REFERENCE_CHANGE: 'Reference data', OWN_CHANGE: 'Own change', ADDED: 'Added', REMOVED: 'Removed', MOVED: 'Moved'};
 
+function ownColsHtml(d, max = 5) {
+  const oc = d.ownColumns || [];
+  if (!oc.length) return '';
+  return oc.slice(0, max).map(c => `<span class="chip" title="${fmtInt(c.count)} of ${fmtInt(d.count)} rows changed ${esc(c.column)}">${esc(c.column)}${c.count !== d.count ? ' ' + fmtInt(c.count) : ''}</span>`).join('')
+    + (oc.length > max ? `<span class="muted small"> +${oc.length - max}</span>` : '');
+}
+
+/** "3 of 10 unexplained" for a review-count object. */
+function reviewCountHtml(rv) {
+  if (!rv || !rv.rowsWithIssues) return '';
+  const un = +rv.unexplained || 0;
+  return `<span class="revc ${un ? 'open' : 'done'}" title="Rows with differences: ${fmtInt(rv.rowsWithIssues)}; expected ${fmtInt(rv.EXPECTED)}, explained ${fmtInt(rv.EXPLAINED)}, defect ${fmtInt(rv.DEFECT)}, open ${fmtInt(rv.OPEN)}, not reviewed ${fmtInt(rv.UNREVIEWED)}">${un ? `${fmtInt(un)} of ${fmtInt(rv.rowsWithIssues)} unexplained` : 'all explained'}</span>`;
+}
+
 /**
- * Ranked causes for one link of an /explain answer.
- * ctx: {job, subject: {feed, key (raw) | null, label}, le: explain.links[i], parentDelta, parentLabel}
+ * Ranked causes for one link of an /explain answer (drivers come ranked from the server).
+ * ctx: {job, subject: {feed, key | null, label}, le: explain.links[i], parentDelta}
  */
 function causesHtml(ctx) {
   const {job, le} = ctx;
   const m = le.measure;
   const childName = feedName(job, le.feed);
-  if (!le.drivers || !le.drivers.length) return `<div class="empty">No ${esc(childName)} rows changed${ctx.subject.key ? ' for this ' + esc(feedName(job, ctx.subject.feed)) : ''}.</div>`;
+  if (!le.drivers || !le.drivers.length) return `<div class="empty">No ${esc(childName.toLowerCase())} rows changed${ctx.subject.key ? ' for this ' + esc(feedName(job, ctx.subject.feed).toLowerCase()) : ''}.</div>`;
   const maxAbs = Math.max(1e-9, ...le.drivers.map(d => Math.abs(+d.measureDelta || 0)));
-  const total = ctx.parentDelta != null ? +ctx.parentDelta : le.drivers.reduce((a, d) => a + (+d.measureDelta || 0), 0);
+  const total = ctx.parentDelta != null && +ctx.parentDelta ? +ctx.parentDelta : le.drivers.reduce((a, d) => a + (+d.measureDelta || 0), 0);
   const main = le.drivers.filter(d => +d.measureDelta !== 0), quiet = le.drivers.length - main.length;
   return `<div class="causes">${le.drivers.map((d, i) => {
     const h = driverHeadline(job, d, childName);
     const md = +d.measureDelta || 0, t = tone(m, md);
     const w = Math.abs(md) / maxAbs * 50;
     const share = total ? Math.round(100 * md / total) : null;
-    return `<div class="cause ${md === 0 && le.drivers.some(x => +x.measureDelta !== 0) ? 'quiet hide' : ''}" data-i="${i}">
+    return `<div class="cause ${md === 0 && main.length ? 'quiet hide' : ''}" data-i="${i}">
       <button class="hd" type="button" aria-expanded="false">
         <span class="rank">${i + 1}</span>
         <span class="what"><span class="lbl">${esc(h.title)}</span>
           <div class="meta"><span class="badge ${d.kind}">${KIND_TXT[d.kind] || d.kind}</span>
-            ${h.via ? ' via ' + esc(h.via) + ' · ' : ' · '}${plural(d.count, childName.toLowerCase() + ' row')}${h.fields ? ' · fields changed: ' + esc(h.fields) : ''}</div></span>
+            ${h.via ? ' via ' + esc(h.via) + ' · ' : ' · '}${plural(d.count, childName.toLowerCase() + ' row')}
+            ${d.ownColumns && d.ownColumns.length ? ' · fields: ' + ownColsHtml(d) : ''}</div>
+          <div class="meta">${annBadge(d.annotation)} ${reviewCountHtml(d.review)}</div></span>
         <span class="impact" title="Change in ${esc(mName(m))} attributed to this cause">
           <span class="num ${t}">${arrow(md)} ${esc(fmtD(md))} <span class="muted small">${share != null && isFinite(share) ? share + '% of change' : ''}</span></span>
           <span class="bar"><span class="mid"></span><i style="background:${toneColor(t || 'neutral')};${md >= 0 ? `left:50%;width:${w}%` : `right:50%;width:${w}%`}"></i></span>
@@ -411,56 +585,40 @@ function causeBodyHtml(ctx, d) {
       ${ctx.parentDelta != null ? `<div class="ch"><span class="muted">${esc(m)}</span> <b class="${tone(m, ctx.parentDelta)}">${fmtD(ctx.parentDelta)}</b> in total</div>` : ''}</div>`;
   const childBox = `<div class="step"><div class="f">${esc(childName)}</div><div class="key">${plural(d.count, 'row')}</div>
       <div class="ch">${deltas.slice(0, 4).map(([c, v]) => `<div><span class="muted">${esc(c)}</span> <span class="${tone(c, v)}">${fmtD(v)}</span></div>`).join('')}</div></div>`;
+  const rootAnn = d.annotation && d.annotation.via === 'CAUSE' ? d.annotation : null;
   if (d.chains && d.chains.length) {
-    parts.push(`<div class="small muted">How the change travels (${d.chains.length > 1 ? d.chains.length + ' paths' : 'one path'}): from the ${esc(feedName(job, subject.feed).toLowerCase())} through the ${esc(childName.toLowerCase())} that use it, to the reference row that changed. Click a key for its own explanation.</div>`);
+    parts.push(`<div class="small muted">How the change travels (${d.chains.length > 1 ? d.chains.length + ' sample paths' : 'one path'}): from the ${esc(feedName(job, subject.feed).toLowerCase())} through the ${esc(childName.toLowerCase())} that use it, to the reference row that changed. Click a key for its own explanation.</div>`);
     for (const ch of d.chains.slice(0, 6)) {
       parts.push(`<div class="chain">${subj}${linkArrow(le.label || 'contains')}${childBox}${ch.steps.map((s, j) =>
-        linkArrow('uses') + stepBox(job, s, j === ch.steps.length - 1 ? 'root' : '')).join('')}</div>`);
+        linkArrow('uses') + stepBox(job, s, j === ch.steps.length - 1 ? 'root' : '', {annotation: rootAnn})).join('')}</div>`);
     }
     if (d.chains.length > 6) parts.push(`<p class="muted small">+${d.chains.length - 6} more paths</p>`);
   } else {
     parts.push(`<div class="chain">${subj}${linkArrow(le.label || 'contains')}${childBox}</div>`);
   }
+  if (d.kind === 'MOVED' && d.from != null) parts.push(`<p class="small">Link group in the baseline: <b>${esc(dispKey(d.from))}</b>; in the test run: <b>${esc(dispKey(d.to))}</b>.</p>`);
   if (deltas.length) parts.push(`<p class="small"><b>Total change over these ${esc(childName.toLowerCase())} rows:</b> ${deltas.map(([c, v]) => `<span class="chip">${esc(c)} <span class="${tone(c, v)}">${fmtD(v)}</span></span>`).join(' ')}</p>`);
+  if (d.ownColumns && d.ownColumns.length) parts.push(`<p class="small"><b>Fields that changed on these rows:</b> ${ownColsHtml(d, 20)}</p>`);
   const samples = d.samples || [];
   parts.push(`<p class="small"><b>${esc(childName)}${d.count > samples.length ? ` (first ${samples.length} of ${fmtInt(d.count)})` : ''}:</b> ${samples.map(k => {
     const raw = k.join(SEP);
     return `<a class="chip" href="${esc(hashFrom({v: 'row', f: le.feed, k: raw}))}">${esc(dispKey(k))}</a>`;
   }).join(' ')}</p>`);
+  if (d.annotation) parts.push(`<div class="annline">${annBadge(d.annotation)} ${annText(d.annotation)}</div>`);
   // actions
   const acts = [];
-  const scopeNode = affectedScope(ctx, d);
-  if (scopeNode) acts.push(`<a class="btn small ghost" href="${esc(hashFrom(scopeNode))}">Show these ${esc(childName.toLowerCase())} in the grid</a>`);
-  if (d.chains && d.chains.length) {
-    const roots = new Map();
-    d.chains.forEach(ch => { const r = ch.steps[ch.steps.length - 1]; roots.set(r.feed + SEP + r.rawKey, r); });
-    for (const r of [...roots.values()].slice(0, 3)) {
-      acts.push(`<a class="btn small ghost" href="${esc(hashFrom({v: 'row', f: r.feed, k: r.rawKey}))}">Explain ${esc(feedName(job, r.feed))} ${esc(r.key)}</a>`);
-      if (job.links.some(l => l.to === r.feed && isLookup(job, l)))
-        acts.push(`<a class="btn small ghost" href="${esc(hashFrom({v: 'impact', f: r.feed}))}">Impact of all ${esc(feedName(job, r.feed).toLowerCase())} changes</a>`);
-    }
+  const sc = d.scope;
+  if (sc && sc.keys && sc.keys.length) {
+    acts.push(`<a class="btn small ghost" href="${esc(hashFrom({v: 'feed', f: sc.feed || le.feed, ks: sc.keys, n: (d.kind === 'REFERENCE_CHANGE' ? 'affected by ' : '') + driverHeadline(job, d, childName).title.slice(0, 60), view: {tab: 'issues', sort: le.measure}}))}">Show ${sc.truncated ? 'first ' + fmtInt(sc.keys.length) + ' of ' : ''}these ${plural(sc.total, childName.toLowerCase() + ' row')}</a>`);
+  }
+  if (d.driverId) acts.push(`<button type="button" class="btn small" data-ann-driver="${esc(d.driverId)}" data-ann-feed="${esc(le.feed)}" data-ann-label="${esc(driverHeadline(job, d, childName).title)}" ${annDisabled(job)}>Review this cause…</button>`);
+  for (const r of (d.rootCauses || []).slice(0, 3)) {
+    acts.push(`<a class="btn small ghost" href="${esc(hashFrom({v: 'row', f: r.feed, k: r.rawKey}))}">Explain ${esc(feedName(job, r.feed))} ${esc(r.key)}</a>`);
+    if (job.links.some(l => l.to === r.feed && isLookup(job, l)))
+      acts.push(`<a class="btn small ghost" href="${esc(hashFrom({v: 'impact', f: r.feed}))}">Impact of all ${esc(feedName(job, r.feed).toLowerCase())} changes</a>`);
   }
   if (acts.length) parts.push(`<div class="row" style="margin:6px 0 0">${acts.join('')}</div>`);
   return parts.join('');
-}
-
-/** Feed-view node listing the child rows behind one driver. */
-function affectedScope(ctx, d) {
-  const {job, le, subject} = ctx;
-  const child = le.feed;
-  const n = {v: 'feed', f: child, view: {}};
-  if (d.kind === 'REFERENCE_CHANGE' && d.chains && d.chains.length) {
-    const first = d.chains[0].steps[0];
-    const l = job.links.find(x => x.from === child && x.to === first.feed);
-    if (!l) return null;
-    const g = [...new Set(d.chains.map(ch => ch.steps[0].rawKey))];
-    return {...n, l: l.id, d: 'up', g, view: {tab: 'all'}, n: 'using ' + feedName(job, first.feed).toLowerCase() + ' ' + g.map(dispKey).slice(0, 3).join(', ')};
-  }
-  const tab = d.kind === 'REMOVED' ? 'onlyA' : d.kind === 'ADDED' ? 'onlyB' : 'changed';
-  const own = d.kind === 'OWN_CHANGE' ? /changed: ([^,]*)/.exec(d.label || '') : null;
-  const view = {tab, col: own ? own[1].trim() : '', sort: le.measure};
-  if (subject.key) return {...n, l: le.link, d: 'down', g: [subject.key], view};
-  return {...n, view};
 }
 
 function reconHtml(job, rec, parentName, childName) {
@@ -468,24 +626,31 @@ function reconHtml(job, rec, parentName, childName) {
   const un = +rec.unexplained || 0, pd = +rec.parentDelta || 0;
   const significant = Math.abs(un) > Math.max(1, Math.abs(pd) * 0.001);
   const ex = +rec.explainedDelta || 0;
-  return `<div class="recon" role="group" aria-label="Measure reconciliation">
+  const hasReview = rec.reviewedDelta != null;
+  const rv = +rec.reviewedDelta || 0, urv = rec.unreviewedDelta != null ? +rec.unreviewedDelta : pd - rv;
+  const rvPct = rec.reviewedPct != null ? Math.max(0, Math.min(100, +rec.reviewedPct)) : (pd ? Math.max(0, Math.min(100, 100 * rv / pd)) : 0);
+  const open = Math.abs(urv) > Math.max(0.005, Math.abs(pd) * 0.0001);
+  return `<div class="recon ${hasReview ? 'five' : ''}" role="group" aria-label="Measure reconciliation">
     <div class="box"><div class="l">Change in ${esc(parentName)} ${esc(mName(rec.column))}</div><div class="v ${tone(rec.column, pd)}">${fmtD(pd)}</div></div>
-    <div class="box"><div class="l">Explained by ${esc(childName.toLowerCase())} changes</div><div class="v">${fmtD(ex)}</div></div>
-    <div class="box ${significant ? 'unexpl' : 'ok'}"><div class="l">Unexplained remainder</div><div class="v">${fmtD(un)}</div>
-      <div class="small">${significant ? 'Not accounted for by the linked rows: check aggregation, scope or rounding.' : 'Fully reconciled'}</div></div>
-    <div class="box"><div class="l">Explained</div><div class="v">${rec.explainedPct != null ? fmtN(rec.explainedPct, 1) + '%' : '–'}</div>
-      <div class="stack" aria-hidden="true"><i style="width:${Math.max(0, Math.min(100, +rec.explainedPct || 0))}%;background:var(--neutral)"></i></div></div>
+    <div class="box"><div class="l">Attributed to ${esc(childName.toLowerCase())} causes</div><div class="v">${fmtD(ex)}</div>
+      <div class="small muted">${rec.explainedPct != null ? fmtN(rec.explainedPct, 1) + '% of the change' : ''}</div></div>
+    <div class="box ${significant ? 'unexpl' : 'ok'}"><div class="l">Not attributed</div><div class="v">${fmtD(un)}</div>
+      <div class="small">${significant ? 'Not accounted for by linked rows: check aggregation, scope or rounding.' : 'Fully attributed'}</div></div>
+    ${hasReview ? `<div class="box ${open ? 'unexpl' : 'ok'} key-box"><div class="l"><b>Still unexplained</b> (not yet reviewed as expected / explained)</div>
+      <div class="v">${fmtD(urv)}</div>
+      <div class="stack" aria-label="${fmtN(rvPct, 1)}% reviewed"><i style="width:${rvPct}%;background:var(--better)"></i></div>
+      <div class="small">${fmtD(rv)} reviewed (${fmtN(rvPct, 1)}%)</div></div>` : ''}
   </div>`;
 }
 
-function bindCauses(el, ctx) {
+function bindCauses(el, ctx, onChange) {
   const q = $('[data-quiet]', el);
   if (q) q.onclick = () => { $$('.cause.quiet', el).forEach(c => c.classList.remove('hide')); q.remove(); };
   $$('.cause', el).forEach(c => {
     const btn = $('.hd', c), bd = $('.bd', c);
     btn.onclick = () => {
       const open = bd.classList.contains('hide');
-      if (open && !bd.innerHTML) bd.innerHTML = causeBodyHtml(ctx, ctx.le.drivers[+c.dataset.i]);
+      if (open && !bd.innerHTML) { bd.innerHTML = causeBodyHtml(ctx, ctx.le.drivers[+c.dataset.i]); bindAnnButtons(bd, ctx.job, onChange); }
       bd.classList.toggle('hide', !open);
       btn.setAttribute('aria-expanded', String(open));
     };
@@ -493,68 +658,45 @@ function bindCauses(el, ctx) {
 }
 
 /**
- * The API buckets rows by root cause AND by which of their own fields changed, so one security price change can show
- * up as three causes. For ranking, merge reference-change buckets that share the same root row(s).
- */
-function mergeDrivers(le) {
-  if (le._merged) return le;
-  const out = [], byRoot = new Map();
-  for (const d of le.drivers) {
-    if (d.kind !== 'REFERENCE_CHANGE' || !d.chains || !d.chains.length) { out.push(d); continue; }
-    const rk = [...new Set(d.chains.map(ch => { const r = ch.steps[ch.steps.length - 1]; return r.feed + SEP + r.rawKey; }))].sort().join('|');
-    const m = byRoot.get(rk);
-    if (!m) { const c = {...d, deltas: {...d.deltas}, samples: [...(d.samples || [])], chains: [...d.chains], parts: 1}; byRoot.set(rk, c); out.push(c); continue; }
-    m.count += d.count; m.parts++;
-    m.measureDelta = String((+m.measureDelta || 0) + (+d.measureDelta || 0));
-    for (const [k, v] of Object.entries(d.deltas || {})) m.deltas[k] = String((+m.deltas[k] || 0) + (+v || 0));
-    for (const x of d.samples || []) if (m.samples.length < 25) m.samples.push(x);
-    for (const ch of d.chains) if (!m.chains.some(y => y.steps.map(s => s.feed + s.rawKey).join() === ch.steps.map(s => s.feed + s.rawKey).join())) m.chains.push(ch);
-    const own = /changed: (.*)$/.exec(d.label || ''), mo = /changed: (.*)$/.exec(m.label || '');
-    if (own && mo) m.label = m.label.replace(/changed: .*$/, 'changed: ' + [...new Set((mo[1] + ', ' + own[1]).split(', '))].join(', '));
-  }
-  out.sort((a, b) => Math.abs(+b.measureDelta || 0) - Math.abs(+a.measureDelta || 0) || b.count - a.count);
-  return {...le, drivers: out, _merged: true};
-}
-
-/**
- * "What changed and why" block for a subject (whole feed or one row): one tab per outgoing link, measure picker,
- * reconciliation and ranked causes. Loads /explain itself.
+ * "What changed and why" block for a subject: one tab per outgoing link, measure picker, reconciliation (incl. how much
+ * is still unexplained after review) and ranked causes. subject.req = the /explain request body ({feed, key} or
+ * {feed, keys} or {feed, link, group, ...}); without key/keys/link it covers the whole feed.
  */
 async function whyBlock(el, job, subject, opts = {}) {
   let exp = opts.explain;
   let linkIdx = 0;
+  const req = subject.req || {feed: subject.feed, key: subject.key || undefined};
+  const reload = async measure => {
+    el.style.opacity = .5;
+    try { exp = await postJson(`/jobs/${job.id}/explain`, {...req, measure}); if (opts.filter) exp.links = exp.links.filter(opts.filter); }
+    catch (err) { toast(err.message, true); }
+    el.style.opacity = 1;
+    render();
+  };
   const render = () => {
-    const links = (exp.links || []).filter(l => l.drivers).map(mergeDrivers);
+    const links = (exp.links || []).filter(l => l.drivers);
     if (!links.length) { el.innerHTML = `<div class="empty">${esc(feedName(job, subject.feed))} has no linked datasets to explain the change.</div>`; return; }
     const le = links[Math.min(linkIdx, links.length - 1)];
-    const parentDelta = subject.key ? (le.reconciliation ? le.reconciliation.parentDelta : null)
-      : (opts.parentTotals && opts.parentTotals[le.measure] != null ? opts.parentTotals[le.measure] : null);
-    const rec = le.reconciliation || (parentDelta != null ? (() => {
-      const ex = le.drivers.reduce((a, d) => a + (+d.measureDelta || 0), 0);
-      return {column: le.measure, parentDelta, explainedDelta: ex, unexplained: +parentDelta - ex, explainedPct: +parentDelta ? 100 * ex / +parentDelta : null};
-    })() : null);
+    const rec = le.reconciliation || null;
+    const parentDelta = rec ? rec.parentDelta : null;
     const ctx = {job, subject, le, parentDelta};
+    const od = le.onDemand || (feedOf(job, le.feed) || {}).status === 'ON_DEMAND';
     el.innerHTML = `
       ${links.length > 1 ? `<div class="tabs" role="tablist" aria-label="Linked dataset to follow">${links.map((l, i) =>
         `<button type="button" role="tab" data-li="${i}" class="${l === le ? 'on' : ''}" aria-selected="${l === le}">${esc(l.label || feedName(job, l.feed))} <span class="muted small">(${esc(feedName(job, l.feed))})</span></button>`).join('')}</div>` : ''}
       <div class="row center" style="margin-bottom:4px">
-        <label class="f">Measure<select data-measure>${(le.measures || []).map(c => `<option value="${esc(c)}" ${c === le.measure ? 'selected' : ''}>${esc(mName(c))}</option>`).join('')}</select></label>
-        <span class="small muted">Causes are ranked by their effect on ${esc(mName(le.measure))}: the summed change of the ${esc(feedName(job, le.feed).toLowerCase())} rows they explain. Click a cause to see the full path.</span>
+        ${(le.measures || []).length ? `<label class="f">Measure<select data-measure>${(le.measures || []).map(c => `<option value="${esc(c)}" ${c === le.measure ? 'selected' : ''}>${esc(mName(c))}</option>`).join('')}</select></label>` : ''}
+        <span class="small muted">Causes are ranked by their effect on ${esc(mName(le.measure))}: the summed change of the ${esc(feedName(job, le.feed).toLowerCase())} rows they explain. Click a cause for the full path and to review it.</span>
       </div>
-      ${reconHtml(job, rec, subject.key ? subject.label : feedName(job, subject.feed), feedName(job, le.feed))}
+      ${od ? `<div class="infobox small">${esc(feedName(job, le.feed))} is diffed on demand: only the rows needed for this explanation were compared.</div>` : ''}
+      ${reconHtml(job, rec, subject.key ? subject.label : (subject.scopeLabel || feedName(job, subject.feed)), feedName(job, le.feed))}
       ${causesHtml(ctx)}`;
     $$('[data-li]', el).forEach(b => b.onclick = () => { linkIdx = +b.dataset.li; render(); });
-    $('[data-measure]', el).onchange = async e => {
-      el.style.opacity = .5;
-      try { exp = await api(`/jobs/${job.id}/explain` + qs({feed: subject.feed, key: subject.key, measure: e.target.value})); }
-      catch (err) { toast(err.message, true); }
-      el.style.opacity = 1;
-      render();
-    };
-    bindCauses(el, ctx);
-    if (opts.openFirst) { const b = $('.cause .hd', el); if (b) b.click(); }
+    if ($('[data-measure]', el)) $('[data-measure]', el).onchange = e => reload(e.target.value);
+    bindCauses(el, ctx, () => { invalidateJob(job.id); route(); });
+    if (opts.openFirst) { const b = $('.cause:not(.hide) .hd', el); if (b) b.click(); }
   };
-  if (!exp) exp = await api(`/jobs/${job.id}/explain` + qs({feed: subject.feed, key: subject.key}));
+  if (!exp) { exp = await postJson(`/jobs/${job.id}/explain`, req); if (opts.filter) exp.links = exp.links.filter(opts.filter); }
   render();
   return exp;
 }
@@ -581,12 +723,33 @@ async function showOverview(job, seq) {
   const top = tops[0];
   const sum = top.summary || {};
   const refs = refFeeds(job);
+  const so = SIGNOFF[job.id] || {};
+  const anyDiff = job.feeds.some(f => f.status === 'DIFF');
+  const rv = job.review || {};
+  const topRv = sum.review || {};
+  const headM = (sum.columns || []).filter(c => c.numeric && c.totalDiff != null).sort((a, b) => measureRank(a.column) - measureRank(b.column))[0];
+  const dqBad = job.feeds.filter(f => f.summary && f.summary.dataQuality && f.summary.dataQuality.verdict !== 'CLEAN');
   app.innerHTML = `
-    <div class="pagehead"><div><h1>${esc(job.name)} <span class="badge ${job.feeds.some(f => f.status === 'DIFF') ? 'DIFF' : 'MATCH'}">${job.feeds.some(f => f.status === 'DIFF') ? 'DIFFERENCES' : 'ALL MATCH'}</span></h1>
-      <div class="sub">${plural(job.feeds.length, 'dataset')} · ${plural(job.links.length, 'link')} · run ${esc(new Date(job.created).toLocaleString(LOCALE))}${job.finished ? ` · ${Math.max(0, (new Date(job.finished) - new Date(job.created)) / 1000).toFixed(1)} s` : ''}</div></div>
-      <div class="row" style="margin:0"><a class="btn ghost" href="#/edit/${esc(job.id)}">Edit rules and re-run</a><a class="btn ghost" href="/api/jobs/${esc(job.id)}/export${qs({feed: top.id})}">Export ${esc(feedName(job, top.id))} to Excel</a></div>
+    <div class="pagehead"><div><h1>${esc(job.name)} <span class="badge ${anyDiff ? 'DIFF' : 'MATCH'}">${anyDiff ? 'DIFFERENCES' : 'ALL MATCH'}</span>
+        ${signoffBadge(so)}</h1>
+      <div class="sub">${plural(job.feeds.length, 'dataset')} · ${plural(job.links.length, 'link')} · run by <b>${esc(job.runBy || 'unknown')}</b>
+        ${esc(fmtTime(job.created))}${job.finished && job.started ? ` · ${fmtDur(job.started, job.finished)}` : ''}
+        ${job.template ? ` · template <a href="#/template/${encodeURIComponent(job.template)}">${esc(job.template)}</a> v${esc(job.templateVersion)}` : ''} · id <span class="mono">${esc(job.id)}</span></div></div>
+      <div class="row" style="margin:0">
+        ${can('ANALYST') ? `<a class="btn ghost" href="#/edit/${esc(job.id)}">Edit rules and re-run</a>` : ''}
+        ${can('ADMIN') ? `<button type="button" class="btn ghost" id="savetpl">Save as template</button>` : ''}
+        <a class="btn ghost" href="/api/jobs/${esc(job.id)}/export${qs({feed: top.id})}">Export ${esc(feedName(job, top.id))} to Excel</a></div>
     </div>
+    <section class="reviewbar ${rv.unexplained ? 'open' : 'done'}" aria-label="Review status">
+      <div class="big"><div class="v">${fmtInt(rv.unexplained || 0)}</div><div class="l">of ${plural(rv.rowsWithIssues || 0, 'row')} with differences <b>still unexplained</b></div></div>
+      ${headM && topRv.unexplainedDeltas && topRv.unexplainedDeltas[headM.column] != null ? `<div class="big"><div class="v ${+topRv.unexplainedDeltas[headM.column] ? 'warnc' : 'better'}">${esc(fmtD(topRv.unexplainedDeltas[headM.column]))}</div>
+        <div class="l">of the ${esc(fmtD(headM.totalDiff))} ${esc(feedName(job, top.id).toLowerCase())} ${esc(mName(headM.column))} change is unexplained</div></div>` : ''}
+      <div class="feedrev">${job.feeds.filter(f => f.summary && f.summary.review && f.summary.review.rowsWithIssues).map(f => `<a href="${esc(hashFrom({v: 'feed', f: f.id, view: {tab: 'issues'}}))}">${esc(feedName(job, f.id))}</a> ${reviewCountHtml(f.summary.review)}`).join('<br>') || '<span class="better">No differences to review.</span>'}</div>
+      <div class="spacer"></div>
+      <div><div class="small muted">Sign-off</div>${signoffBadge(so, true)}<div><a href="#signoff" class="small">${so.state === 'APPROVED' ? 'View sign-off' : can('APPROVER') ? 'Approve or reject' : 'Details'}</a></div></div>
+    </section>
     <div id="stale"></div>
+    ${dqBad.length ? `<div class="warnbox" role="alert"><b>Data quality:</b> ${dqBad.map(f => `<a href="${esc(hashFrom({v: 'feed', f: f.id}))}#dq">${esc(feedName(job, f.id))}</a> <span class="badge DQ-${esc(f.summary.dataQuality.verdict)}">${esc(f.summary.dataQuality.verdict)}</span> ${esc(dqShort(f.summary.dataQuality))}`).join(' · ')}</div>` : ''}
     <section class="panel" aria-labelledby="h-lin"><div class="panel-h"><h2 id="h-lin">Datasets and how they link</h2>
       <span class="small muted">Each box is one dataset compared baseline (A) vs test run (B). Click a box to open its differences.</span></div>
       ${lineageHtml(job, {hrefFor: f => hashFrom({v: 'feed', f: f.id})})}</section>
@@ -597,19 +760,24 @@ async function showOverview(job, seq) {
         <span class="small muted">${esc(feedName(job, top.id))} changes, explained by the linked datasets</span></div>
         <div id="why"><div class="loading">Working out root causes…</div></div></section>
       <div>
+        <section class="panel" id="signoff" aria-labelledby="h-so"><div class="panel-h"><h2 id="h-so">Review and sign-off</h2></div><div id="sopanel"></div></section>
         <section class="panel" aria-labelledby="h-ref"><div class="panel-h"><h2 id="h-ref">Reference data changes</h2></div><div id="refs"><div class="loading">Loading…</div></div></section>
         <section class="panel" aria-labelledby="h-files"><h2 id="h-files">Datasets compared</h2>
-          <div style="overflow-x:auto"><table><thead><tr><th>Dataset and files (A / B)</th><th class="num">Changed</th><th class="num">Removed</th><th class="num">Added</th></tr></thead><tbody>
-          ${job.feeds.map(f => { const s = f.summary || {}; return `<tr><td class="wrap"><a href="${esc(hashFrom({v: 'feed', f: f.id}))}">${esc(feedName(job, f.id))}</a>
-            <div class="small muted">${esc(s.baselineFile)} / ${esc(s.testrunFile)}</div></td>
-            <td class="num ${s.matchedWithDiffs ? 'worse' : ''}">${fmtInt(s.matchedWithDiffs)}</td><td class="num ${s.onlyInA ? 'worse' : ''}">${fmtInt(s.onlyInA)}</td><td class="num ${s.onlyInB ? 'worse' : ''}">${fmtInt(s.onlyInB)}</td></tr>`; }).join('')}
+          <div style="overflow-x:auto"><table><thead><tr><th>Dataset</th><th>Data quality</th><th class="num">Changed</th><th class="num">Removed</th><th class="num">Added</th><th class="num">Unexplained</th></tr></thead><tbody>
+          ${job.feeds.map(f => { const s = f.summary || {}; const od = f.status === 'ON_DEMAND'; const r = s.review || {}; return `<tr><td class="wrap"><a href="${esc(hashFrom({v: 'feed', f: f.id}))}">${esc(feedName(job, f.id))}</a>
+            ${od ? ` <span class="badge ON_DEMAND">ON DEMAND</span><div class="small muted">${fmtInt(f.diffedCount || 0)} keys diffed so far</div>` : ''}</td>
+            <td>${s.dataQuality ? `<span class="badge DQ-${esc(s.dataQuality.verdict)}">${esc(s.dataQuality.verdict)}</span>` : ''}</td>
+            <td class="num ${s.matchedWithDiffs ? 'worse' : ''}">${fmtInt(s.matchedWithDiffs)}</td><td class="num ${s.onlyInA ? 'worse' : ''}">${fmtInt(s.onlyInA)}</td><td class="num ${s.onlyInB ? 'worse' : ''}">${fmtInt(s.onlyInB)}</td>
+            <td class="num ${r.unexplained ? 'warnc' : ''}">${r.rowsWithIssues ? fmtInt(r.unexplained) : ''}</td></tr>`; }).join('')}
           </tbody></table></div></section>
+        <section class="panel" aria-labelledby="h-prov"><details id="prov"><summary><h2 id="h-prov" style="display:inline">Run details and input files</h2> <span class="small muted">who, when, version, file fingerprints</span></summary>
+          ${provenanceHtml(job)}</details></section>
       </div>
     </div>`;
   requestAnimationFrame(() => drawLineageEdges(job));
-  const totals = {};
-  (sum.columns || []).forEach(c => { if (c.numeric) totals[c.column] = c.totalDiff; });
-  whyBlock($('#why'), job, {feed: top.id, key: null, label: 'All rows'}, {parentTotals: totals, openFirst: true})
+  if ($('#savetpl')) $('#savetpl').onclick = () => saveTemplateDialog(job);
+  signoffPanel($('#sopanel'), job);
+  whyBlock($('#why'), job, {feed: top.id, key: null, label: 'All rows', req: {feed: top.id}}, {openFirst: true})
     .catch(e => { $('#why').innerHTML = `<div class="empty">Could not explain: ${esc(e.message)}</div>`; });
   // reference feeds: impact + stale checks
   const impacts = await Promise.all(refs.map(f => api(`/jobs/${job.id}/impact` + qs({feed: f.id, limit: 500})).then(r => [f, r]).catch(() => [f, []])));
@@ -628,22 +796,39 @@ async function showOverview(job, seq) {
   }
   $('#refs').innerHTML = impacts.length ? impacts.map(([f, rows]) => {
     const s = f.summary || {};
+    const od = f.status === 'ON_DEMAND';
     const nStale = rows.filter(r => (r.usedBy || []).some(u => u.warning)).length;
     return `<div style="margin-bottom:12px"><div class="row center" style="margin-bottom:4px"><b>${esc(feedName(job, f.id))}</b>
-        <span class="badge ${s.status}">${s.status}</span>
-        <span class="small muted">${plural(s.matchedWithDiffs || 0, 'changed row')}, ${fmtInt(s.onlyInA || 0)} removed, ${fmtInt(s.onlyInB || 0)} added${nStale ? ` · <span class="badge STALE">${nStale} possibly stale</span>` : ''}</span>
+        <span class="badge ${od ? 'ON_DEMAND' : s.status}">${od ? 'ON DEMAND' : esc(s.status)}</span>
+        <span class="small muted">${od ? fmtInt(f.diffedCount || 0) + ' keys diffed so far · ' : ''}${plural(s.matchedWithDiffs || 0, 'changed row')}, ${fmtInt(s.onlyInA || 0)} removed, ${fmtInt(s.onlyInB || 0)} added${nStale ? ` · <span class="badge STALE">${nStale} possibly stale</span>` : ''}</span>
         <span class="spacer"></span><a class="btn small ghost" href="${esc(hashFrom({v: 'impact', f: f.id}))}">Impact view</a></div>
       ${rows.length ? `<table><tbody>${rows.slice(0, 4).map(r => `<tr class="clickable" data-href="${esc(hashFrom({v: 'row', f: f.id, k: r.rawKey}))}">
           <td class="key"><a href="${esc(hashFrom({v: 'row', f: f.id, k: r.rawKey}))}">${esc(dispKey(r.key))}</a></td>
           <td class="wrap small">${r.status === 'DIFF' ? (r.changes || []).slice(0, 2).map(c => `${esc(c.column)} ${esc(fmtN(c.a))} → <b>${esc(fmtN(c.b))}</b>`).join('; ') : `<span class="badge ${r.status}">${r.status === 'ONLY_A' ? 'removed' : 'added'}</span>`}</td>
           <td class="num small">used by ${fmtInt(r.referencingRows)}${(r.usedBy || []).some(u => u.warning) ? ' <span class="badge STALE">stale?</span>' : ''}</td></tr>`).join('')}</tbody></table>
-        ${rows.length > 4 ? `<div class="small muted">+${rows.length - 4} more</div>` : ''}` : '<div class="small muted">No changes.</div>'}</div>`;
+        ${rows.length > 4 ? `<div class="small muted">+${rows.length - 4} more</div>` : ''}` : `<div class="small muted">${od ? 'Changes appear here once rows are diffed (drill into them).' : 'No changes.'}</div>`}</div>`;
   }).join('') : '<div class="small muted">No dataset in this reconciliation is used as reference data.</div>';
   $$('#refs tr[data-href]').forEach(tr => tr.onclick = e => { if (e.target.tagName !== 'A') location.hash = tr.dataset.href; });
 }
 
+/** Who ran it, when, with what version, template and exactly which input files (size, modified, SHA-256). */
+function provenanceHtml(job) {
+  const side = (s, label) => !s ? `<tr><td>${label}</td><td colspan="4" class="muted">not recorded</td></tr>` : `<tr><td>${label}</td>
+    <td class="wrap"><b>${esc(s.fileName || '')}</b><div class="small muted mono breakall">${esc(s.location || s.ref || '')}</div></td>
+    <td class="num">${s.bytes != null ? fmtBytes(s.bytes) : ''}</td><td class="nowrap small">${esc(s.modifiedAt ? fmtTime(s.modifiedAt) : '')}</td>
+    <td class="mono small breakall" title="SHA-256 ${esc(s.sha256 || '')}">${s.sha256 ? esc(s.sha256.slice(0, 16)) + '…' : '<span class="muted">off</span>'}
+      ${s.sha256 ? `<button type="button" class="btn link small" data-copy="${esc(s.sha256)}" aria-label="Copy SHA-256 of ${esc(s.fileName || '')}">copy</button>` : ''}</td></tr>`;
+  return `<dl class="kv" style="margin:8px 0 10px"><dt>Run by</dt><dd>${esc(job.runBy || 'unknown')}</dd>
+      <dt>Submitted</dt><dd>${esc(fmtTime(job.created))}</dd><dt>Started / finished</dt><dd>${esc(fmtTime(job.started))} → ${esc(fmtTime(job.finished))}</dd>
+      <dt>App version</dt><dd>${esc(job.appVersion || '')}</dd>
+      <dt>Template</dt><dd>${job.template ? `<a href="#/template/${encodeURIComponent(job.template)}">${esc(job.template)}</a> version ${esc(job.templateVersion)}` : '<span class="muted">none (ad-hoc setup)</span>'}</dd>
+      <dt>Audit</dt><dd><a href="#/audit?job=${encodeURIComponent(job.id)}">Audit events of this run</a></dd></dl>
+    ${job.feeds.map(f => `<h3 style="margin-top:10px">${esc(feedName(job, f.id))}</h3><div style="overflow-x:auto"><table class="prov"><thead><tr><th>Side</th><th>File and location</th><th class="num">Size</th><th>Modified</th><th>SHA-256</th></tr></thead>
+      <tbody>${side(f.baseline, 'Baseline (A)')}${side(f.testrun, 'Test run (B)')}</tbody></table></div>`).join('')}`;
+}
+
 // ================================================================ feed view
-const TABS = [['changed', 'Changed'], ['onlyA', 'Removed (only in A)'], ['onlyB', 'Added (only in B)'], ['equal', 'Unchanged'], ['all', 'All matched'], ['dups', 'Duplicate keys']];
+const TABS = [['issues', 'All issues'], ['changed', 'Changed'], ['onlyA', 'Removed (only in A)'], ['onlyB', 'Added (only in B)'], ['equal', 'Unchanged'], ['all', 'All matched'], ['dups', 'Duplicate keys']];
 
 function groupingsOf(job, feedId) {
   const f = feedOf(job, feedId), out = [];
@@ -660,75 +845,114 @@ function setView(patch, replace) {
   if (replace) { history.replaceState(null, '', h); CUR = node; loadGrid(JOBS[CUR.job]); } else location.hash = h;
 }
 
-let FV = null;   // feed view data: {sum, rows}
+let FV = null;   // feed view data: {sum, scope, rows, dupKeys, sel}
+
+/** Scope of the current feed page as /summary, /rows, /explain body fields (all given scopes are intersected). */
+function scopeBody(n = CUR) {
+  const b = {feed: n.f};
+  if (n.l && n.g && n.g.length) Object.assign(b, {link: n.l, dir: n.d || 'down', group: n.g});
+  if (n.l2 && n.g2 && n.g2.length) Object.assign(b, {link2: n.l2, dir2: n.d2 || 'down', group2: n.g2});
+  if (n.ks && n.ks.length) b.keys = n.ks;
+  return b;
+}
+const isScoped = (n = CUR) => !!((n.l && n.g && n.g.length) || (n.l2 && n.g2 && n.g2.length) || (n.ks && n.ks.length));
+const normKey = k => dispKey(k).replace(/\s*\|\s*/g, '|');
 
 async function showFeed(job, seq) {
   const fid = CUR.f;
   const feed = feedOf(job, fid);
   if (!feed) throw new Error('No dataset ' + fid + ' in this reconciliation');
-  const scopeQ = {feed: fid, link: CUR.l, dir: CUR.l ? CUR.d : null, group: CUR.l ? CUR.g : null};
-  const sum = await api(`/jobs/${job.id}/summary` + qs(scopeQ));
+  const scope = scopeBody();
+  const scoped = isScoped();
+  const sum = await postJson(`/jobs/${job.id}/summary`, scope);
   if (seq !== renderSeq) return;
-  FV = {sum, scopeQ};
+  const od = feed.status === 'ON_DEMAND' || sum.onDemand;
+  const dq = sum.dataQuality || (feed.summary || {}).dataQuality;
+  // duplicate keys (unique-key mode): flag them in the grid
+  let dups = null;
+  if (!sum.allowDuplicateKeys && dq && (+dq.duplicateKeysA || 0) + (+dq.duplicateKeysB || 0) > 0) {
+    try { dups = await api(`/jobs/${job.id}/rows` + qs({feed: fid, tab: 'dups', size: 1000})); } catch { dups = null; }
+  }
+  if (seq !== renderSeq) return;
+  FV = {sum, scope, dups, dupKeys: new Set(((dups && dups.rows) || []).map(r => normKey(r.key))), sel: new Set()};
   const v = CUR.view;
-  if (!v.tab) v.tab = sum.matchedWithDiffs ? 'changed' : sum.onlyInA ? 'onlyA' : sum.onlyInB ? 'onlyB' : 'all';
-  const scoped = !!CUR.l && CUR.g.length;
+  const issues = (+sum.matchedWithDiffs || 0) + (+sum.onlyInA || 0) + (+sum.onlyInB || 0);
+  if (!v.tab) v.tab = issues ? 'issues' : 'all';
   const isRef = job.links.some(l => l.to === fid && isLookup(job, l));
   const groupings = groupingsOf(job, fid);
-  const numericCols = sum.columns.filter(c => c.numeric);
+  const rv = sum.review || {};
+  const fa = rv.feedAnnotation;
   const card = (label, val, tab, cls, title) => `<button type="button" class="card ${cls || ''} ${v.tab === tab ? 'on' : ''}" data-tab="${tab}" title="${esc(title || '')}">
       <div class="v">${typeof val === 'number' ? fmtInt(val) : esc(val)}</div><div class="l">${esc(label)}</div></button>`;
+  const exportQ = {feed: fid, link: scope.link, dir: scope.dir, group: scope.group, link2: scope.link2, dir2: scope.dir2, group2: scope.group2,
+    keys: scope.keys && scope.keys.length <= 300 ? scope.keys : null};
   app.innerHTML = `
     ${crumbs(job)}
-    <div class="pagehead"><div><h1>${esc(scopeText(job, CUR))} <span class="badge ${sum.status}">${sum.status}</span></h1>
+    <div class="pagehead"><div><h1>${esc(scopeText(job, CUR))}${CUR.n && CUR.ks ? ` <span class="muted" style="font-weight:400">${esc(CUR.n)}</span>` : ''}
+        <span class="badge ${od && !scoped ? 'ON_DEMAND' : sum.status}">${od && !scoped ? 'ON DEMAND' : esc(sum.status)}</span>
+        ${dq && !scoped ? `<a href="#dq" class="badge DQ-${esc(dq.verdict)}" title="Data quality">data ${esc(dq.verdict.toLowerCase())}</a>` : ''}</h1>
       <div class="sub">Baseline <b>${esc(sum.baselineFile)}</b> vs test run <b>${esc(sum.testrunFile)}</b> · key ${esc(sum.keyColumns.join(' + '))}
-        ${sum.allowDuplicateKeys ? ' · rows sharing a key are consolidated' : ''}${sum.elapsedMs != null ? ` · compared in ${fmtInt(sum.elapsedMs)} ms` : ''}</div></div>
+        ${sum.allowDuplicateKeys ? ' · rows sharing a key are consolidated' : ''}${sum.elapsedMs ? ` · compared in ${fmtInt(sum.elapsedMs)} ms` : ''}</div></div>
       <div class="row" style="margin:0">
         ${scoped ? `<a class="btn ghost" href="${esc(hashFrom({v: 'feed', f: fid}))}">All ${esc(feedName(job, fid).toLowerCase())}</a>` : ''}
         ${isRef ? `<a class="btn ghost" href="${esc(hashFrom({v: 'impact', f: fid}))}">Reference data impact</a>` : ''}
-        <a class="btn ghost" href="/api/jobs/${esc(job.id)}/export${qs(scopeQ)}">Export to Excel</a>
+        ${!scoped ? `<button type="button" class="btn ghost" data-ann-feed-all="${esc(fid)}" ${annDisabled(job)}>Review whole dataset…</button>` : ''}
+        <a class="btn ghost" href="/api/jobs/${esc(job.id)}/export${qs(exportQ)}">Export to Excel</a>
       </div></div>
-    <div class="panel tight">${lineageHtml(job, {compact: true, current: fid, hrefFor: f => hashFrom({v: 'feed', f: f.id})})}</div>
+    ${od ? `<div class="infobox"><b>Diffed on demand.</b> ${esc(feedName(job, fid))} is only compared for the rows you drill into (or that a root-cause analysis needs).
+      ${scoped ? 'The rows below were diffed just now.' : `So far ${plural(feed.diffedCount || sum.diffedCount || 0, 'key')} have been diffed; the counts below cover only those.`}</div>` : ''}
+    ${fa ? `<div class="annline">${annBadge(fa)} Whole-dataset review: ${annText(fa)}</div>` : ''}
+    ${job.feeds.length > 1 ? `<div class="panel tight">${lineageHtml(job, {compact: true, current: fid, hrefFor: f => hashFrom({v: 'feed', f: f.id})})}</div>` : ''}
     ${schemaNote(sum)}
     <div class="cards">
       ${card('Rows A / B', fmtInt(sum.rowsA) + ' / ' + fmtInt(sum.rowsB), 'all', '', 'Rows in baseline / test run')}
+      ${card('All issues', issues, 'issues', issues ? 'bad' : 'good', 'Changed, removed and added rows in one list')}
       ${card('Changed', sum.matchedWithDiffs, 'changed', sum.matchedWithDiffs ? 'bad' : 'good', 'Keys in both runs with at least one difference')}
       ${card('Removed (only in A)', sum.onlyInA, 'onlyA', sum.onlyInA ? 'bad' : 'good')}
       ${card('Added (only in B)', sum.onlyInB, 'onlyB', sum.onlyInB ? 'bad' : 'good')}
       ${card('Unchanged', sum.matchedEqual, 'equal', 'good')}
-      <div class="card ${sum.cellDiffs ? 'bad' : 'good'}"><div class="v">${fmtInt(sum.cellDiffs)}</div><div class="l">Cell differences</div></div>
+      <div class="card ${rv.unexplained ? 'warn' : 'good'}" title="Rows with differences whose review status is not expected or explained"><div class="v">${fmtInt(rv.unexplained || 0)}</div><div class="l">Unexplained of ${fmtInt(rv.rowsWithIssues || 0)}</div></div>
       ${!scoped ? card(sum.allowDuplicateKeys ? 'Keys with several rows A / B' : 'Duplicate keys A / B', fmtInt(sum.duplicateKeysA) + ' / ' + fmtInt(sum.duplicateKeysB), 'dups',
         (sum.duplicateKeysA + sum.duplicateKeysB) && !sum.allowDuplicateKeys ? 'bad' : '') : ''}
     </div>
-    <div class="grid-60">
+    ${unexplainedDeltasHtml(rv)}
+    <div class="${job.links.length ? 'grid-60' : ''}">
       <section class="panel" aria-labelledby="h-cols"><div class="panel-h"><h2 id="h-cols">Columns</h2>
         <label class="small"><input type="checkbox" id="allcols"> show unchanged columns</label></div>
         <div class="tablewrap" style="max-height:430px" id="coltable"></div>
-        <p class="small muted">Totals are over ${scoped ? 'the rows in this scope' : 'all rows'} of each run. Click a column to list the rows where it differs, biggest change first.</p></section>
-      <section class="panel" aria-labelledby="h-fwhy"><div class="panel-h"><h2 id="h-fwhy">Why did these rows change?</h2></div><div id="fwhy" class="narrow scrollpane"><div class="loading">Loading…</div></div></section>
+        <p class="small muted">Totals are over ${scoped ? 'the rows in this scope' : 'all rows'} of each run; columns with rollup NONE (ratios, percentages) have no total. Click a column to list the rows where it differs, biggest change first.</p></section>
+      ${job.links.length ? `<section class="panel" aria-labelledby="h-fwhy"><div class="panel-h"><h2 id="h-fwhy">Why did these rows change?</h2></div><div id="fwhy" class="narrow scrollpane"><div class="loading">Loading…</div></div></section>` : ''}
     </div>
+    ${!scoped && dq ? `<section class="panel" id="dq" aria-labelledby="h-dq">${dqPanelHtml(job, sum, dq, dups)}</section>` : ''}
     <section class="panel" aria-labelledby="h-rows">
       <div class="tabs" role="tablist" aria-label="Rows to show" id="h-rows">
         ${TABS.filter(([t]) => t !== 'dups' || !scoped).map(([t, l]) => {
-          const n = t === 'changed' ? sum.matchedWithDiffs : t === 'onlyA' ? sum.onlyInA : t === 'onlyB' ? sum.onlyInB : t === 'equal' ? sum.matchedEqual : t === 'all' ? sum.matchedKeys : null;
+          const n = t === 'issues' ? issues : t === 'changed' ? sum.matchedWithDiffs : t === 'onlyA' ? sum.onlyInA : t === 'onlyB' ? sum.onlyInB : t === 'equal' ? sum.matchedEqual : t === 'all' ? sum.matchedKeys : null;
           return `<button type="button" role="tab" data-tab="${t}" class="${v.tab === t ? 'on' : ''}" aria-selected="${v.tab === t}">${esc(l)}${n != null ? ` <span class="muted">${fmtInt(n)}</span>` : ''}</button>`;
         }).join('')}
-        ${!scoped ? groupings.map(g => `<button type="button" role="tab" data-tab="groups:${esc(g.name)}" class="${v.tab === 'groups:' + g.name ? 'on' : ''}">${esc(g.label)}</button>`).join('') : ''}
+        ${!scoped ? groupings.map(g => `<button type="button" role="tab" data-tab="groups:${esc(g.name)}" class="${v.tab === 'groups:' + g.name ? 'on' : ''}" aria-selected="${v.tab === 'groups:' + g.name}">${esc(g.label)}</button>`).join('') : ''}
       </div>
       <div class="filters" id="filters"></div>
+      <div id="bulk" class="bulk hide" role="region" aria-label="Selected rows"></div>
       <div id="grid"><div class="loading">Loading rows…</div></div>
     </section>`;
   requestAnimationFrame(() => drawLineageEdges(job));
   $$('[data-tab]').forEach(b => b.onclick = () => setView({tab: b.dataset.tab, page: 0, col: b.dataset.tab === v.tab ? v.col : '', q: b.dataset.tab === v.tab ? v.q : '', filter: ''}));
+  const fb = $('[data-ann-feed-all]');
+  if (fb) fb.onclick = () => annotateDialog(job, {type: 'FEED', feed: fid, label: 'the whole ' + feedName(job, fid).toLowerCase() + ' dataset'}, () => { invalidateJob(job.id); route(); });
   const renderCols = all => {
-    const cols = sum.columns.filter(c => all || c.mismatches > 0 || (c.numeric && +c.totalDiff !== 0));
-    $('#coltable').innerHTML = cols.length ? `<table><thead><tr><th>Column</th><th class="num">Rows differing</th>
-      <th class="num">Total A</th><th class="num">Total B</th><th class="num">Change</th><th class="num">%</th></tr></thead><tbody>
-      ${cols.map(c => { const t = tone(c.column, c.totalDiff); return `<tr class="clickable" data-col="${esc(c.column)}" tabindex="0" title="${esc(c.rule)}">
-        <td><b>${esc(c.column)}</b> <span class="muted small">${esc(c.numeric ? '' : 'text')}</span></td>
+    const cols = sum.columns.filter(c => all || c.mismatches > 0 || (c.numeric && c.totalDiff != null && +c.totalDiff !== 0) || (+c.parseErrorsA || 0) + (+c.parseErrorsB || 0) > 0);
+    const anyPE = sum.columns.some(c => (+c.parseErrorsA || 0) + (+c.parseErrorsB || 0) > 0);
+    $('#coltable').innerHTML = cols.length ? `<table><thead><tr><th>Column</th><th>Type</th><th class="num">Rows differing</th>
+      <th class="num">Total A</th><th class="num">Total B</th><th class="num">Change</th><th class="num">%</th>${anyPE ? '<th class="num">Unparseable A / B</th>' : ''}</tr></thead><tbody>
+      ${cols.map(c => { const t = tone(c.column, c.totalDiff); const pe = (+c.parseErrorsA || 0) + (+c.parseErrorsB || 0); const noTot = c.numeric && c.totalA == null;
+        return `<tr class="clickable" data-col="${esc(c.column)}" tabindex="0" title="${esc(c.rule)}">
+        <td><b>${esc(c.column)}</b></td><td class="small muted">${esc(String(c.type || (c.numeric ? 'NUMERIC' : 'TEXT')).toLowerCase())}</td>
         <td class="num ${c.mismatches ? 'worse' : ''}" title="${fmtN(c.matchPct, 2)}% of matched keys equal">${fmtInt(c.mismatches)}</td>
+        ${noTot ? `<td class="num muted small" colspan="4" title="Rollup NONE: a total of this column means nothing (ratio / percentage)">no total</td>` : `
         <td class="num">${fmtN(c.totalA, 2)}</td><td class="num">${fmtN(c.totalB, 2)}</td>
-        <td class="num ${t}">${c.totalDiff != null && +c.totalDiff !== 0 ? arrow(c.totalDiff) + ' ' + fmtD(c.totalDiff) : ''}</td><td class="num ${t}">${+c.totalDiff ? fmtP(c.totalDiffPct) : ''}</td></tr>`; }).join('')}
+        <td class="num ${t}">${c.totalDiff != null && +c.totalDiff !== 0 ? arrow(c.totalDiff) + ' ' + fmtD(c.totalDiff) : ''}</td><td class="num ${t}">${+c.totalDiff ? fmtP(c.totalDiffPct) : ''}</td>`}
+        ${anyPE ? `<td class="num ${pe ? 'worse' : ''}">${pe ? fmtInt(c.parseErrorsA || 0) + ' / ' + fmtInt(c.parseErrorsB || 0) : ''}</td>` : ''}</tr>`; }).join('')}
       </tbody></table>` : '<div class="empty">All compared columns match.</div>';
     $$('#coltable tr[data-col]').forEach(tr => {
       const goCol = () => { const c = sum.columns.find(x => x.column === tr.dataset.col); setView({tab: 'changed', col: c.mismatches ? c.column : '', sort: c.numeric ? c.column : v.sort, page: 0}); };
@@ -739,40 +963,92 @@ async function showFeed(job, seq) {
   $('#allcols').onchange = e => renderCols(e.target.checked);
   renderFilters(job, sum, groupings);
   loadGrid(job);
-  feedWhy(job, fid, sum, seq).catch(e => { $('#fwhy').innerHTML = `<div class="empty">${esc(e.message)}</div>`; });
+  if (job.links.length) feedWhy(job, fid, sum, seq).catch(e => { $('#fwhy').innerHTML = `<div class="empty">${esc(e.message)}</div>`; });
+}
+
+/** "Still unexplained: rwa +1.2M, ead …" for a review object with unexplainedDeltas. */
+function unexplainedDeltasHtml(rv) {
+  const ud = Object.entries((rv && rv.unexplainedDeltas) || {}).filter(([, x]) => +x !== 0).sort((a, b) => measureRank(a[0]) - measureRank(b[0]));
+  if (!ud.length) return '';
+  return `<div class="small unexpl-line"><b>Change still unexplained</b> (rows not reviewed as expected / explained):
+    ${ud.slice(0, 8).map(([c, x]) => `<span class="chip">${esc(mName(c))} <span class="${tone(c, x)}">${esc(fmtD(x))}</span></span>`).join(' ')}</div>`;
+}
+
+const dqShort = dq => {
+  const p = [];
+  if (!dq) return '';
+  const dk = (+dq.duplicateKeysA || 0) + (+dq.duplicateKeysB || 0);
+  if (dk && !dq.duplicateKeysExpected) p.push(plural(dk, 'duplicate key'));
+  if ((+dq.badRowsA || 0) + (+dq.badRowsB || 0)) p.push(plural((+dq.badRowsA || 0) + (+dq.badRowsB || 0), 'malformed row'));
+  if ((+dq.parseErrorsA || 0) + (+dq.parseErrorsB || 0)) p.push(plural((+dq.parseErrorsA || 0) + (+dq.parseErrorsB || 0), 'unparseable value'));
+  if ((+dq.blankKeysA || 0) + (+dq.blankKeysB || 0)) p.push(plural((+dq.blankKeysA || 0) + (+dq.blankKeysB || 0), 'blank key'));
+  return p.join(', ');
+};
+
+/** Data quality of a whole feed: verdict, encodings, duplicates (with line numbers), malformed rows, blank keys, parse errors. */
+function dqPanelHtml(job, sum, dq, dups) {
+  const ab = (a, b) => `<td class="num ${+a ? 'worse' : ''}">${fmtInt(a || 0)}</td><td class="num ${+b ? 'worse' : ''}">${fmtInt(b || 0)}</td>`;
+  const pe = Object.entries(dq.parseErrorsByColumn || {});
+  const col = c => (sum.columns || []).find(x => x.column === c) || {};
+  const samples = dq.parseErrorSamples || sum.parseErrorSamples || [];
+  const bad = dq.badRows || sum.badRows || [];
+  const sideTxt = s => /^(A|baseline)$/i.test(s) ? 'A' : /^(B|testrun)$/i.test(s) ? 'B' : s;
+  return `<div class="panel-h"><h2 id="h-dq">Data quality <span class="badge DQ-${esc(dq.verdict)}">${esc(dq.verdict)}</span></h2>
+      <span class="small muted">${dq.verdict === 'CLEAN' ? 'Nothing was dropped or guessed: every row was read and every value parsed.' : 'Check these before trusting the comparison: nothing is silently dropped, but these rows or values may compare differently than you expect.'}</span></div>
+    <div class="grid2"><div><table class="dqt"><thead><tr><th>Check</th><th class="num">Baseline (A)</th><th class="num">Test run (B)</th></tr></thead><tbody>
+      <tr><td>Encoding read as</td><td class="num">${esc(dq.encodingA || (sum.baselineFile && /\.xlsx?$/i.test(sum.baselineFile) ? 'Excel' : '–'))}</td><td class="num">${esc(dq.encodingB || (sum.testrunFile && /\.xlsx?$/i.test(sum.testrunFile) ? 'Excel' : '–'))}</td></tr>
+      <tr><td>${dq.duplicateKeysExpected ? 'Keys with several rows (consolidated, expected)' : 'Duplicate keys (only the first row is compared)'}</td>${dq.duplicateKeysExpected ? `<td class="num">${fmtInt(dq.duplicateKeysA)}</td><td class="num">${fmtInt(dq.duplicateKeysB)}</td>` : ab(dq.duplicateKeysA, dq.duplicateKeysB)}</tr>
+      <tr><td>Rows with the wrong number of fields</td>${ab(dq.badRowsA, dq.badRowsB)}</tr>
+      <tr><td>Rows with a blank key</td>${ab(dq.blankKeysA, dq.blankKeysB)}</tr>
+      <tr><td>Unparseable values</td>${ab(dq.parseErrorsA, dq.parseErrorsB)}</tr>
+      </tbody></table>
+      ${pe.length ? `<h3 style="margin-top:10px">Unparseable values by column</h3><table class="dqt"><thead><tr><th>Column</th><th>Type / rule</th><th class="num">A</th><th class="num">B</th></tr></thead><tbody>
+        ${pe.map(([c, n]) => `<tr><td><b>${esc(c)}</b></td><td class="small muted">${esc(col(c).rule || col(c).type || '')}</td>${ab(n.A, n.B)}</tr>`).join('')}</tbody></table>
+        <p class="small muted">A value that does not parse is never matched to a number or date: it equals only identical text. Fix the format settings of the column (decimal / thousands separator, date formats) or the source data.</p>` : ''}
+    </div><div>
+      ${dups && dups.rows && dups.rows.length ? `<h3>Duplicate keys</h3><div class="tablewrap" style="max-height:220px"><table class="dqt"><thead><tr><th>Side</th><th>Key</th><th class="num">Rows</th><th>Source lines</th></tr></thead><tbody>
+        ${dups.rows.slice(0, 200).map(r => `<tr><td>${esc(sideTxt(r.side))}</td><td><a href="${esc(hashFrom({v: 'row', f: CUR.f, k: String(r.key).split('|').join(SEP)}))}">${esc(dispKey(r.key))}</a></td><td class="num">${fmtInt(r.count)}</td>
+          <td class="small mono">${esc((r.lines || []).join(', '))}${r.count > (r.lines || []).length && (r.lines || []).length ? ' …' : ''}</td></tr>`).join('')}</tbody></table></div>
+        ${dups.truncated ? '<p class="small muted">List capped.</p>' : ''}` : ''}
+      ${samples.length ? `<h3 style="margin-top:10px">Sample unparseable values</h3><div class="tablewrap" style="max-height:220px"><table class="dqt"><thead><tr><th>Side</th><th>Column</th><th>Key</th><th class="num">Line</th><th>Value</th></tr></thead><tbody>
+        ${samples.slice(0, 200).map(x => `<tr><td>${esc(sideTxt(x.side))}</td><td>${esc(x.column)}</td><td>${esc(x.key)}</td><td class="num">${x.line > 0 ? fmtInt(x.line) : ''}</td><td class="mono">${esc(x.value)}</td></tr>`).join('')}</tbody></table></div>` : ''}
+      ${bad.length ? `<h3 style="margin-top:10px">Malformed rows</h3><div class="tablewrap" style="max-height:220px"><table class="dqt"><thead><tr><th>Side</th><th class="num">Line</th><th class="num">Fields</th><th class="num">Expected</th></tr></thead><tbody>
+        ${bad.slice(0, 200).map(x => `<tr><td>${esc(sideTxt(x.side))}</td><td class="num">${fmtInt(x.line)}</td><td class="num">${fmtInt(x.fields)}</td><td class="num">${fmtInt(x.expected)}</td></tr>`).join('')}</tbody></table></div>`
+        : (+dq.badRowsA || 0) + (+dq.badRowsB || 0) ? '<p class="small muted">Malformed rows are padded or cut to the header width and still compared. Line numbers are in the Excel export.</p>' : ''}
+      ${dq.verdict === 'CLEAN' ? '<p class="small better">✓ No data quality issues.</p>' : ''}
+    </div></div>`;
 }
 
 /** Picks the most useful explanation for the rows in this view. */
 async function feedWhy(job, fid, sum, seq) {
   const el = $('#fwhy');
-  const scoped = CUR.l && CUR.g.length;
+  const scoped = isScoped();
+  const onlyLink = scoped && CUR.l && !CUR.l2 && !(CUR.ks && CUR.ks.length);
   const l = CUR.l ? linkOf(job, CUR.l) : null;
-  if (scoped && CUR.d === 'down' && CUR.g.length === 1 && sameCols(l.fromColumns, feedOf(job, l.from).keyColumns)) {
+  const ownLinks = job.links.some(x => x.from === fid);
+  if (onlyLink && CUR.d === 'down' && CUR.g.length === 1 && l && sameCols(l.fromColumns, feedOf(job, l.from).keyColumns)) {
     // e.g. trades of portfolio P001: explain that portfolio row through this link
-    const exp = await api(`/jobs/${job.id}/explain` + qs({feed: l.from, key: CUR.g[0]}));
-    if (seq !== renderSeq) return;
-    exp.links = exp.links.filter(x => x.link === l.id);
-    return whyBlock(el, job, {feed: l.from, key: CUR.g[0], label: feedName(job, l.from) + ' ' + dispKey(CUR.g[0])}, {explain: exp});
+    return whyBlock(el, job, {feed: l.from, key: CUR.g[0], label: feedName(job, l.from) + ' ' + dispKey(CUR.g[0]), req: {feed: l.from, key: CUR.g[0]}},
+      {filter: x => x.link === l.id});
   }
-  if (scoped && CUR.d === 'up' && CUR.g.length <= 3) {
+  if (onlyLink && CUR.d === 'up' && CUR.g.length <= 3) {
     // e.g. trades that use collateral COL0005: what changed on that collateral, and did its users follow?
     const exps = await Promise.all(CUR.g.map(g => api(`/jobs/${job.id}/explain` + qs({feed: l.to, key: g})).catch(() => null)));
     if (seq !== renderSeq) return;
     el.innerHTML = exps.filter(Boolean).map(x => subjectSummary(job, l.to, x, true)).join('') || '<div class="empty">Nothing to explain.</div>';
     return;
   }
+  if (scoped && ownLinks) {
+    // any other scope (several groups, keys, intersected links): explain exactly these rows through their own links
+    return whyBlock(el, job, {feed: fid, key: null, label: scopeText(job, CUR), scopeLabel: 'these ' + feedName(job, fid).toLowerCase(), req: scopeBody()});
+  }
   if (!scoped) {
     const inc = job.links.find(x => x.to === fid && !isLookup(job, x)) || job.links.find(x => x.to === fid);
-    if (inc) {
-      const exp = await api(`/jobs/${job.id}/explain` + qs({feed: inc.from}));
-      if (seq !== renderSeq) return;
-      exp.links = exp.links.filter(x => x.link === inc.id);
-      const parent = feedOf(job, inc.from), totals = {};
-      if (!isLookup(job, inc)) ((parent.summary || {}).columns || []).forEach(c => { if (c.numeric) totals[c.column] = c.totalDiff; });
-      return whyBlock(el, job, {feed: inc.from, key: null, label: 'All rows'}, {explain: exp, parentTotals: totals});
+    if (inc && !isLookup(job, inc)) {
+      return whyBlock(el, job, {feed: inc.from, key: null, label: 'All rows', req: {feed: inc.from}}, {filter: x => x.link === inc.id});
     }
-    if (job.links.some(x => x.from === fid)) return whyBlock(el, job, {feed: fid, key: null, label: 'All rows'},
-      {parentTotals: Object.fromEntries(sum.columns.filter(c => c.numeric).map(c => [c.column, c.totalDiff]))});
+    if (ownLinks) return whyBlock(el, job, {feed: fid, key: null, label: 'All rows', req: {feed: fid}});
+    if (inc) return whyBlock(el, job, {feed: inc.from, key: null, label: 'All rows', req: {feed: inc.from}}, {filter: x => x.link === inc.id});
   }
   el.innerHTML = '<div class="empty">Open a row to see why it changed.</div>';
 }
@@ -783,9 +1059,9 @@ function subjectSummary(job, feed, x, withTitle) {
   const raw = (x.key || []).join(SEP);
   const chains = (x.rootCauses || []);
   return `<div style="margin-bottom:10px">
-    ${withTitle ? `<h3><a href="${esc(hashFrom({v: 'row', f: feed, k: raw}))}">${esc(feedName(job, feed))} ${esc(key)}</a> <span class="badge ${x.status}">${esc(x.status)}</span></h3>` : ''}
+    ${withTitle ? `<h3><a href="${esc(hashFrom({v: 'row', f: feed, k: raw}))}">${esc(feedName(job, feed))} ${esc(key)}</a> <span class="badge ${x.status}">${esc(statusTxt(x.status))}</span> ${annBadge(x.annotation)}</h3>` : ''}
     ${(x.changes || []).length ? `<div class="small">${changeList(x.changes, 8)}</div>` : ''}
-    ${chains.length ? `<div class="small muted" style="margin-top:6px">Caused by:</div>${chains.slice(0, 3).map(ch => `<div class="chain">${ch.steps.map((s, j) => (j ? linkArrow('uses') : '') + stepBox(job, s, j === ch.steps.length - 1 ? 'root' : '')).join('')}</div>`).join('')}` : ''}
+    ${chains.length ? `<div class="small muted" style="margin-top:6px">Caused by:</div>${chains.slice(0, 3).map(ch => `<div class="chain">${ch.steps.map((s, j) => (j ? linkArrow('uses') : '') + stepBox(job, s, j === ch.steps.length - 1 ? 'root' : '', {annotate: false})).join('')}</div>`).join('')}` : ''}
     ${(x.usedBy || []).filter(u => u.warning).map(u => `<div class="warnbox" style="margin-top:8px"><b>Stale?</b> ${esc(u.warning)}</div>`).join('')}
   </div>`;
 }
@@ -796,26 +1072,29 @@ function schemaNote(s) {
   if (s.columnsOnlyInB && s.columnsOnlyInB.length) parts.push('Columns only in the test run: ' + s.columnsOnlyInB.map(c => `<span class="chip">${esc(c)}</span>`).join(''));
   if (s.columnsIgnored && s.columnsIgnored.length) parts.push('<span class="muted">Not compared:</span> ' + s.columnsIgnored.map(c => `<span class="chip">${esc(c)}</span>`).join(''));
   if (s.truncated) parts.push('<b>Detail rows were capped</b> (counts are exact). Raise recon.engine.max-detail-rows to keep more.');
+  if (s.groupsTotal > 200) parts.push(`<span class="muted">Scope has ${fmtInt(s.groupsTotal)} groups.</span>`);
   return parts.length ? `<div class="small" style="margin:-4px 0 10px">${parts.join(' &nbsp; ')}</div>` : '';
 }
 
 function renderFilters(job, sum, groupings) {
   const v = CUR.view, el = $('#filters');
   const sizeSel = `<label class="f">Rows per page<select id="f-size">${[25, 50, 100, 250, 500].map(n => `<option ${n === v.size ? 'selected' : ''}>${n}</option>`).join('')}</select></label>`;
-  const search = `<label class="f">Search key or value<input type="text" id="f-search" value="${esc(v.q)}" placeholder="e.g. TRD0000123" aria-label="Search key or value"></label>`;
+  const search = `<label class="f">Search key or value<input type="text" id="f-search" value="${esc(v.q)}" placeholder="e.g. TRD0000123"></label>`;
   if (v.tab.startsWith('groups:')) {
-    el.innerHTML = `${search}<label class="f">Show<select id="f-gf"><option value="">Groups with issues</option><option value="all" ${v.filter === 'all' ? 'selected' : ''}>All groups</option></select></label>${sizeSel}`;
+    el.innerHTML = `${search}<label class="f">Show<select id="f-gf"><option value="">Groups with issues</option><option value="all" ${v.filter === 'all' ? 'selected' : ''}>All groups</option></select></label>
+      <label class="f">Sort<select id="f-gs"><option value="">by name</option><option value="issues" ${v.sort === 'issues' ? 'selected' : ''}>most issues first</option><option value="rows" ${v.sort === 'rows' ? 'selected' : ''}>largest first</option></select></label>${sizeSel}`;
     $('#f-gf').onchange = e => setView({filter: e.target.value, page: 0});
+    $('#f-gs').onchange = e => setView({sort: e.target.value, page: 0});
   } else if (v.tab === 'dups') {
     el.innerHTML = '';
   } else {
-    const compare = ['changed', 'all', 'equal'].includes(v.tab);
+    const compare = ['changed', 'all', 'equal', 'issues'].includes(v.tab);
     el.innerHTML = `${search}
-      ${compare && v.tab !== 'equal' ? `<label class="f">Column differs<select id="f-col"><option value="">any column</option>
+      ${['changed', 'all'].includes(v.tab) ? `<label class="f">Column differs<select id="f-col"><option value="">any column</option>
         ${sum.columns.filter(c => c.mismatches > 0).map(c => `<option ${c.column === v.col ? 'selected' : ''}>${esc(c.column)}</option>`).join('')}</select></label>` : ''}
       ${compare ? `<label class="f">Sort by<select id="f-sort"><option value="">key order</option>
-        ${sum.columns.map(c => `<option value="${esc(c.column)}" ${c.column === v.sort ? 'selected' : ''}>${c.numeric ? 'biggest change in ' : ''}${esc(c.column)}</option>`).join('')}</select></label>
-      <label class="small" style="align-self:center"><input type="checkbox" id="f-cols" ${v.cols === 'all' ? 'checked' : ''}> show unchanged columns</label>` : ''}
+        ${sum.columns.map(c => `<option value="${esc(c.column)}" ${c.column === v.sort ? 'selected' : ''}>${c.numeric ? 'biggest change in ' : ''}${esc(c.column)}</option>`).join('')}</select></label>` : ''}
+      <label class="small" style="align-self:center"><input type="checkbox" id="f-cols" ${v.cols === 'all' ? 'checked' : ''}> show unchanged columns</label>
       ${sizeSel}`;
     if ($('#f-col')) $('#f-col').onchange = e => setView({col: e.target.value, page: 0});
     if ($('#f-sort')) $('#f-sort').onchange = e => setView({sort: e.target.value, page: 0});
@@ -831,29 +1110,75 @@ async function loadGrid(job) {
   const v = CUR.view, g = $('#grid');
   if (!g) return;
   const seq = renderSeq;
-  const base = {...FV.scopeQ, page: v.page, size: v.size, search: v.q};
+  const base = {...FV.scope, page: v.page, size: v.size, search: v.q || null};
   let q;
-  if (v.tab.startsWith('groups:')) q = {feed: CUR.f, tab: 'groups', grouping: v.tab.slice(7), filter: v.filter === 'all' ? 'all' : 'diffs', page: v.page, size: v.size, search: v.q};
-  else if (v.tab === 'changed') q = {...base, tab: 'compare', filter: 'diffs', column: v.col, sort: v.sort};
-  else if (v.tab === 'all') q = {...base, tab: 'compare', filter: 'all', column: v.col, sort: v.sort};
-  else if (v.tab === 'equal') q = {...base, tab: 'compare', filter: 'equal', sort: v.sort};
+  if (v.tab.startsWith('groups:')) q = {feed: CUR.f, tab: 'groups', grouping: v.tab.slice(7), filter: v.filter === 'all' ? 'all' : 'diffs', sort: v.sort || null, page: v.page, size: v.size, search: v.q || null};
+  else if (v.tab === 'changed') q = {...base, tab: 'compare', filter: 'diffs', column: v.col || null, sort: v.sort || null};
+  else if (v.tab === 'all') q = {...base, tab: 'compare', filter: 'all', column: v.col || null, sort: v.sort || null};
+  else if (v.tab === 'equal') q = {...base, tab: 'compare', filter: 'equal', sort: v.sort || null};
+  else if (v.tab === 'issues') q = {...base, tab: 'issues', sort: v.sort || null};
   else q = {...base, tab: v.tab};
   let d;
-  try { d = await api(`/jobs/${job.id}/rows` + qs(q)); } catch (e) { g.innerHTML = `<div class="empty">${esc(e.message)}</div>`; return; }
+  try { d = await postJson(`/jobs/${job.id}/rows`, q); } catch (e) { g.innerHTML = `<div class="empty">${esc(e.message)}</div>`; return; }
   if (seq !== renderSeq) return;
+  FV.rows = d;
+  FV.sel.clear();
   if (v.tab.startsWith('groups:')) g.innerHTML = groupsTable(job, d, v.tab.slice(7));
   else if (v.tab === 'dups') g.innerHTML = dupsTable(d);
-  else if (v.tab === 'onlyA' || v.tab === 'onlyB') g.innerHTML = sideTable(job, d);
-  else g.innerHTML = compareTable(job, d);
+  else g.innerHTML = gridTable(job, d);
   if (v.tab !== 'dups') g.insertAdjacentHTML('beforeend', pager(d));
+  renderBulk(job);
   $$('[data-page]', g).forEach(b => b.onclick = () => setView({page: +b.dataset.page}));
-  $$('th[data-sort]', g).forEach(th => th.onclick = () => setView({sort: th.dataset.sort === v.sort ? '' : th.dataset.sort, page: 0}));
+  $$('th[data-sort]', g).forEach(th => {
+    const f = () => setView({sort: th.dataset.sort === v.sort ? '' : th.dataset.sort, page: 0});
+    th.onclick = f; th.onkeydown = e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); f(); } };
+  });
   $$('[data-go]', g).forEach(b => b.onclick = e => { e.stopPropagation(); location.hash = b.dataset.go; });
   $$('tr[data-row]', g).forEach(tr => {
-    tr.onclick = e => { if (!e.target.closest('a,button')) location.hash = tr.dataset.row; };
+    tr.onclick = e => { if (!e.target.closest('a,button,input,label')) location.hash = tr.dataset.row; };
     tr.onkeydown = e => { if (e.key === 'Enter' && e.target === tr) location.hash = tr.dataset.row; };
   });
-  FV.rows = d;
+  $$('input[data-selk]', g).forEach(cb => cb.onchange = () => { cb.checked ? FV.sel.add(cb.dataset.selk) : FV.sel.delete(cb.dataset.selk); renderBulk(job); });
+  const all = $('#selall', g);
+  if (all) all.onchange = () => { $$('input[data-selk]', g).forEach(cb => { cb.checked = all.checked; all.checked ? FV.sel.add(cb.dataset.selk) : FV.sel.delete(cb.dataset.selk); }); renderBulk(job); };
+}
+
+/** Bulk review bar: selected rows, or every row in this view (up to 10,000). */
+function renderBulk(job) {
+  const el = $('#bulk');
+  if (!el) return;
+  const d = FV.rows;
+  const reviewable = d && d.rows && ['issues', 'changed', 'onlyA', 'onlyB'].includes(CUR.view.tab) && d.total > 0;
+  if (!reviewable || !can('ANALYST')) { el.classList.add('hide'); return; }
+  el.classList.remove('hide');
+  const n = FV.sel.size;
+  el.innerHTML = `<span class="small">${n ? `<b>${plural(n, 'row')}</b> selected` : 'Tick rows to review several at once, or'}</span>
+    <button type="button" class="btn small" id="bulk-sel" ${n ? '' : 'disabled'} ${annDisabled(job)}>Review selected…</button>
+    <button type="button" class="btn small ghost" id="bulk-all" ${d.total > 10000 ? 'disabled title="More than 10,000 rows: narrow the view first"' : ''} ${annDisabled(job)}>Review all ${plural(d.total, 'row')} in this view…</button>
+    ${n ? '<button type="button" class="btn link small" id="bulk-clear">Clear selection</button>' : ''}`;
+  const done = () => { invalidateJob(job.id); route(); };
+  const fname = feedName(job, CUR.f).toLowerCase();
+  $('#bulk-sel').onclick = () => annotateDialog(job, {type: 'ROW', feed: CUR.f, keys: [...FV.sel], label: plural(FV.sel.size, 'selected ' + fname + ' row')}, done);
+  $('#bulk-all').onclick = async () => {
+    try {
+      const keys = await allKeysOfView(job);
+      annotateDialog(job, {type: 'ROW', feed: CUR.f, keys, label: plural(keys.length, fname + ' row') + ' in this view'}, done);
+    } catch (e) { toast(e.message, true); }
+  };
+  if ($('#bulk-clear')) $('#bulk-clear').onclick = () => { FV.sel.clear(); $$('input[data-selk]').forEach(c => c.checked = false); const a = $('#selall'); if (a) a.checked = false; renderBulk(job); };
+}
+
+/** Raw keys of every row in the current grid view (paged at 1000). */
+async function allKeysOfView(job) {
+  const v = CUR.view;
+  const tab = v.tab === 'changed' ? 'compare' : v.tab;
+  const keys = [];
+  for (let page = 0; page < 10; page++) {
+    const d = await postJson(`/jobs/${job.id}/rows`, {...FV.scope, tab, filter: v.tab === 'changed' ? 'diffs' : null, column: v.col || null, search: v.q || null, page, size: 1000});
+    d.rows.forEach(r => keys.push(r.rawKey));
+    if (keys.length >= d.total || !d.rows.length) break;
+  }
+  return keys;
 }
 
 function drillButtons(job, r) {
@@ -862,14 +1187,16 @@ function drillButtons(job, r) {
   return `<div class="drills">${links.map(lk => {
     const down = lk.direction === 'down';
     const disp = (lk.display || []).map(dispKey);
+    const pending = lk.diffed === false;
     const n = lk.issues ? (lk.rowsA <= 1 && lk.rowsB <= 1 ? 'changed' : lk.issues + ' with issues') : '';
-    const node = {v: 'feed', f: lk.feed, l: lk.link, d: lk.direction, g: lk.groups, n, view: {tab: lk.issues ? '' : 'all'}};
+    const node = {v: 'feed', f: lk.feed, l: lk.link, d: lk.direction, g: lk.groups, n, view: {tab: lk.issues || pending ? '' : 'all'}};
     const fname = feedName(job, lk.feed);
-    const single = (lk.rowsA <= 1 && lk.rowsB <= 1);
-    const what = single && disp.length === 1 ? disp[0] : fmtInt(Math.max(lk.rowsA, lk.rowsB)) + ' rows';
-    const title = `${lk.label || ''}${lk.label ? ': ' : ''}${fname} ${disp.join(', ')} · rows A ${fmtInt(lk.rowsA)} / B ${fmtInt(lk.rowsB)}${lk.issues ? ' · ' + lk.issues + ' with issues' : ' · all match'}`;
-    return `<button type="button" class="drillbtn ${down ? '' : 'up'}" data-go="${esc(hashFrom(node))}" title="${esc(title)}" aria-label="${esc((down ? 'Drill down to ' : 'Drill up to ') + title)}">
-      ${down ? '' : '▴ '}${esc(fname)} ${esc(what)}${lk.issues ? ` · <span class="iss">${single ? 'changed' : fmtInt(lk.issues) + ' changed'}</span>` : ''}${down ? ' ▸' : ''}</button>`;
+    const single = pending ? disp.length === 1 : (lk.rowsA <= 1 && lk.rowsB <= 1);
+    const what = single && disp.length === 1 ? disp[0] : pending ? plural(disp.length, 'value') : fmtInt(Math.max(lk.rowsA, lk.rowsB)) + ' rows';
+    const title = `${lk.label || ''}${lk.label ? ': ' : ''}${fname} ${disp.join(', ')}` + (pending ? ' · not diffed yet: compared when you open it'
+      : ` · rows A ${fmtInt(lk.rowsA)} / B ${fmtInt(lk.rowsB)}${lk.issues ? ' · ' + lk.issues + ' with issues' : ' · all match'}`);
+    return `<button type="button" class="drillbtn ${down ? '' : 'up'} ${pending ? 'pending' : ''}" data-go="${esc(hashFrom(node))}" title="${esc(title)}" aria-label="${esc((down ? 'Drill down to ' : 'Drill up to ') + title)}">
+      ${down ? '' : '▴ '}${esc(fname)} ${esc(what)}${pending ? ' · <span class="od">diff on drill</span>' : lk.issues ? ` · <span class="iss">${single ? 'changed' : fmtInt(lk.issues) + ' changed'}</span>` : ''}${down ? ' ▸' : ''}</button>`;
   }).join('')}</div>`;
 }
 
@@ -877,7 +1204,7 @@ function cellHtml(c, col) {
   const numeric = col.numeric, cls = numeric ? 'num' : '';
   if (!c.m) {
     if (c.a === c.b || c.b == null) return `<td class="${cls}">${esc(numeric ? fmtN(c.a) : c.a)}</td>`;
-    return `<td class="${cls}">${esc(numeric ? fmtN(c.a) : c.a)}<div class="within" title="Different but within tolerance">≈ ${esc(numeric ? fmtN(c.b) : c.b)}</div></td>`;
+    return `<td class="${cls}">${esc(numeric ? fmtN(c.a) : c.a)}<div class="within" title="Different text but equal under the column rule (tolerance, format, value map)">≈ ${esc(numeric ? fmtN(c.b) : c.b)}</div></td>`;
   }
   const sa = toSet(c.a), sb = toSet(c.b);
   if (sa.length > 1 || sb.length > 1) {
@@ -894,32 +1221,50 @@ function toSet(v) {
   if (v == null) return [];
   return v.startsWith('{') && v.endsWith('}') ? v.slice(1, -1).split('; ') : [v];
 }
-const statusTxt = s => ({DIFF: 'changed', MATCH: 'same', ONLY_A: 'removed', ONLY_B: 'added'}[s] || s);
+const statusTxt = s => ({DIFF: 'changed', MATCH: 'same', EQUAL: 'same', ONLY_A: 'removed', ONLY_B: 'added'}[s] || s);
 
-function compareTable(job, d) {
+/** Value of a compare column in a one-sided row (row values follow that side's headers). */
+function sideValue(d, r, name) {
+  const hdr = r.side === 'A' ? d.headersA : r.side === 'B' ? d.headersB : (d.headers || d.headersA || []);
+  const i = (hdr || []).indexOf(name);
+  return i < 0 ? null : (r.row || [])[i];
+}
+
+/** One grid for every row kind: matched rows show A → B per cell; removed / added rows show their one side. */
+function gridTable(job, d) {
   if (!d.rows.length) return `<div class="empty">No rows${CUR.view.q ? ' match the search' : ''}.</div>`;
   const v = CUR.view;
   let idx = d.columns.map((c, i) => i);
   if (v.cols !== 'all' && v.tab !== 'equal') {
-    const shown = idx.filter(i => d.rows.some(r => r.cells[i].m) || d.columns[i].name === v.sort);
-    if (shown.length) idx = shown;
+    const diffRows = d.rows.filter(r => r.cells);
+    const shown = idx.filter(i => diffRows.some(r => r.cells[i] && r.cells[i].m) || d.columns[i].name === v.sort);
+    if (shown.length && diffRows.length) idx = shown;
   }
-  return `<div class="tablewrap"><table aria-label="Rows, baseline to test run"><thead><tr>${d.keyColumns.map(k => `<th>${esc(k)}</th>`).join('')}
-      <th>Status</th><th>Linked data</th>
-      ${idx.map(i => { const c = d.columns[i]; return `<th class="${c.numeric ? 'num sortable' : 'sortable'} ${v.sort === c.name ? 'sorted' : ''}" data-sort="${esc(c.name)}" title="${esc(c.rule)}. Click to sort${c.numeric ? ' by biggest change' : ''}." aria-sort="${v.sort === c.name ? 'descending' : 'none'}">${esc(c.name)}${v.sort === c.name ? ' ▾' : ''}</th>`; }).join('')}</tr></thead><tbody>
-    ${d.rows.map(r => `<tr class="clickable" tabindex="0" data-row="${esc(hashFrom({v: 'row', f: CUR.f, k: r.rawKey}))}">${r.key.map(k => `<td class="key">${esc(k)}</td>`).join('')}
-      <td><span class="badge ${r.status}">${statusTxt(r.status)}</span>${r.status === 'DIFF' ? ` <button type="button" class="whybtn" data-go="${esc(hashFrom({v: 'row', f: CUR.f, k: r.rawKey}))}">Why?</button>` : ''}</td>
+  const selectable = can('ANALYST') && ['issues', 'changed', 'onlyA', 'onlyB'].includes(v.tab) && !jobLocked(job);
+  const sideCell = (r, c) => {
+    const x = sideValue(d, r, c.name);
+    if (x == null) return `<td class="muted small">–</td>`;
+    const txt = c.numeric ? fmtN(x) : x;
+    return `<td class="${c.numeric ? 'num' : ''} side-${r.side}" title="${r.side === 'A' ? 'Baseline only (removed in test run)' : 'Test run only (added)'}">${r.side === 'A' ? `<span class="a">${esc(txt)}</span>` : `<b>${esc(txt)}</b>`}</td>`;
+  };
+  return `<div class="tablewrap"><table aria-label="Rows, baseline to test run"><thead><tr>
+      ${selectable ? `<th class="selc"><input type="checkbox" id="selall" aria-label="Select all rows on this page"></th>` : ''}
+      ${d.keyColumns.map(k => `<th>${esc(k)}</th>`).join('')}
+      <th>Status</th><th>Review</th><th>Linked data</th>
+      ${idx.map(i => { const c = d.columns[i]; return `<th class="${c.numeric ? 'num sortable' : 'sortable'} ${v.sort === c.name ? 'sorted' : ''}" data-sort="${esc(c.name)}" tabindex="0" title="${esc(c.rule)}. Click to sort${c.numeric ? ' by biggest change' : ''}." aria-sort="${v.sort === c.name ? 'descending' : 'none'}">${esc(c.name)}${v.sort === c.name ? ' ▾' : ''}</th>`; }).join('')}</tr></thead><tbody>
+    ${d.rows.map(r => {
+      const dup = FV.dupKeys && FV.dupKeys.size && FV.dupKeys.has(normKey(r.key));
+      const href = hashFrom({v: 'row', f: CUR.f, k: r.rawKey});
+      return `<tr class="clickable ${r.side ? 'onesided' : ''}" tabindex="0" data-row="${esc(href)}">
+      ${selectable ? `<td class="selc"><input type="checkbox" data-selk="${esc(r.rawKey)}" aria-label="Select ${esc(dispKey(r.key))}"></td>` : ''}
+      ${r.key.map(k => `<td class="key">${esc(k) || '<i class="muted">blank</i>'}</td>`).join('')}
+      <td class="nowrap"><span class="badge ${r.status}">${statusTxt(r.status)}</span>${dup ? ' <span class="badge DUPLICATE" title="This key has several rows in the source; only the first was compared">duplicate</span>' : ''}
+        ${r.status === 'DIFF' ? ` <button type="button" class="whybtn" data-go="${esc(href)}">Why?</button>` : ''}</td>
+      <td>${annBadge(r.annotation) || '<span class="muted small">–</span>'}</td>
       <td>${drillButtons(job, r)}</td>
-      ${idx.map(i => cellHtml(r.cells[i], d.columns[i])).join('')}</tr>`).join('')}
+      ${idx.map(i => r.cells ? cellHtml(r.cells[i], d.columns[i]) : sideCell(r, d.columns[i])).join('')}</tr>`;
+    }).join('')}
     </tbody></table></div>${d.truncated ? '<p class="muted small">Detail rows were capped; counts above are exact.</p>' : ''}`;
-}
-
-function sideTable(job, d) {
-  if (!d.rows.length) return '<div class="empty">No rows.</div>';
-  const hdr = d.headers || [];
-  return `<div class="tablewrap"><table><thead><tr><th>Status</th><th>Linked data</th>${hdr.map(h => `<th>${esc(h)}</th>`).join('')}</tr></thead><tbody>
-    ${d.rows.map(r => `<tr class="clickable" tabindex="0" data-row="${esc(hashFrom({v: 'row', f: CUR.f, k: r.rawKey}))}"><td><span class="badge ${r.status}">${statusTxt(r.status)}</span></td><td>${drillButtons(job, r)}</td>
-      ${(r.row || []).map((x, i) => `<td class="${isNum(x) && !d.keyColumns.includes(hdr[i]) ? 'num' : ''} ${d.keyColumns.includes(hdr[i]) ? 'key' : ''}">${esc(isNum(x) && !d.keyColumns.includes(hdr[i]) && !/_id$|date/i.test(hdr[i] || '') ? fmtN(x) : x)}</td>`).join('')}</tr>`).join('')}</tbody></table></div>`;
 }
 
 function groupsTable(job, d, grouping) {
@@ -937,49 +1282,42 @@ function groupsTable(job, d, grouping) {
 
 function dupsTable(d) {
   if (!d.rows.length) return '<div class="empty">No duplicate keys.</div>';
-  return `<div class="tablewrap"><table><thead><tr><th>Side</th><th>Key</th><th class="num">Rows with this key</th></tr></thead><tbody>
-    ${d.rows.map(r => `<tr><td>${esc(r.side === 'A' ? 'Baseline (A)' : r.side === 'B' ? 'Test run (B)' : r.side)}</td><td>${esc(dispKey(r.key))}</td><td class="num">${fmtInt(r.count)}</td></tr>`).join('')}</tbody></table></div>
-    <p class="muted small">${FV.sum.allowDuplicateKeys ? 'These keys have several rows; they were consolidated into one row per key before comparing.' : 'Only the first row of a duplicated key is compared. Tick "Key is not unique" on the dataset to consolidate them instead.'}</p>`;
+  return `<div class="tablewrap"><table><thead><tr><th>Side</th><th>Key</th><th class="num">Rows with this key</th><th>Source lines</th></tr></thead><tbody>
+    ${d.rows.map(r => `<tr><td>${esc(/^(A|baseline)$/i.test(r.side) ? 'Baseline (A)' : /^(B|testrun)$/i.test(r.side) ? 'Test run (B)' : r.side)}</td><td>${esc(dispKey(r.key))}</td><td class="num">${fmtInt(r.count)}</td>
+      <td class="small mono">${esc((r.lines || []).join(', '))}</td></tr>`).join('')}</tbody></table></div>
+    <p class="muted small">${FV.sum.allowDuplicateKeys ? 'These keys have several rows; they were consolidated into one row per key before comparing.' : 'Only the first row of a duplicated key is compared (flagged "duplicate" in the grid). Tick "Key is not unique" on the dataset to consolidate them instead.'}</p>`;
 }
 
 function pager(d) {
   const pages = Math.max(1, Math.ceil(d.total / d.size));
   if (pages <= 1) return `<div class="pager muted small">${plural(d.total, 'row')}</div>`;
-  return `<div class="pager"><button type="button" class="btn small ghost" data-page="0" ${d.page === 0 ? 'disabled' : ''}>« First</button>
+  return `<nav class="pager" aria-label="Pages"><button type="button" class="btn small ghost" data-page="0" ${d.page === 0 ? 'disabled' : ''}>« First</button>
     <button type="button" class="btn small ghost" data-page="${d.page - 1}" ${d.page === 0 ? 'disabled' : ''}>‹ Previous</button>
-    <span class="small">Page ${d.page + 1} of ${fmtInt(pages)} · ${plural(d.total, 'row')}</span>
+    <span class="small">Page ${fmtInt(d.page + 1)} of ${fmtInt(pages)} · ${plural(d.total, 'row')}</span>
     <button type="button" class="btn small ghost" data-page="${d.page + 1}" ${d.page + 1 >= pages ? 'disabled' : ''}>Next ›</button>
-    <button type="button" class="btn small ghost" data-page="${pages - 1}" ${d.page + 1 >= pages ? 'disabled' : ''}>Last »</button></div>`;
+    <button type="button" class="btn small ghost" data-page="${pages - 1}" ${d.page + 1 >= pages ? 'disabled' : ''}>Last »</button></nav>`;
 }
 
 // ================================================================ row detail: what changed and why
-async function fetchRow(job, feed, rawKey) {
-  const first = String(rawKey).split(SEP)[0];
-  for (const q of [{tab: 'issues'}, {tab: 'compare', filter: 'equal'}]) {
-    const d = await api(`/jobs/${job.id}/rows` + qs({feed, ...q, search: first, size: 1000}));
-    const r = d.rows.find(x => x.rawKey === rawKey);
-    if (r) return {row: r, columns: d.columns, keyColumns: d.keyColumns};
-  }
-  return null;
-}
-
 async function showRow(job, seq) {
   const fid = CUR.f, key = CUR.k;
   const fname = feedName(job, fid);
-  const [found, exp] = await Promise.all([fetchRow(job, fid, key).catch(() => null),
-    api(`/jobs/${job.id}/explain` + qs({feed: fid, key}))]);
+  const [rowRes, exp] = await Promise.all([
+    api(`/jobs/${job.id}/row` + qs({feed: fid, key})).catch(e => (e.status === 404 ? null : Promise.reject(e))),
+    api(`/jobs/${job.id}/explain` + qs({feed: fid, key})).catch(() => ({links: [], changes: []}))]);
   if (seq !== renderSeq) return;
-  const r = found && found.row;
-  const status = r ? r.status : (exp.status === 'EQUAL' ? 'MATCH' : exp.status);
-  const keyCols = (feedOf(job, fid) || {}).keyColumns || [];
-  const keyVals = exp.key || String(key).split(SEP);
-  const changes = exp.changes || [];
+  const r = rowRes && rowRes.row;
+  const status = r ? r.status : (exp.status === 'EQUAL' ? 'MATCH' : exp.status || 'MATCH');
+  const keyCols = (rowRes && rowRes.keyColumns) || (feedOf(job, fid) || {}).keyColumns || [];
+  const keyVals = (r && r.key) || exp.key || String(key).split(SEP);
+  const changes = (r && r.changes) || exp.changes || [];
   const rootCauses = exp.rootCauses || [];
   const chainLinks = (exp.links || []).filter(le => { const l = linkOf(job, le.link); return l && !isLookup(job, l); });
   const usedBy = exp.usedBy || [];
   const warnings = usedBy.filter(u => u.warning);
+  const ann = (r && r.annotation) || exp.annotation;
+  const hasIssue = status !== 'MATCH';
   const subjStep = {feed: fid, feedName: feedOf(job, fid).name, key: dispKey(keyVals), rawKey: key, status: exp.status, changes};
-  // headline sentence
   let headline = '';
   if (status === 'ONLY_A') headline = `This ${esc(fname.toLowerCase())} row is in the baseline but missing from the test run.`;
   else if (status === 'ONLY_B') headline = `This ${esc(fname.toLowerCase())} row is new in the test run.`;
@@ -990,15 +1328,23 @@ async function showRow(job, seq) {
   } else if (chainLinks.some(le => le.drivers && le.drivers.length)) {
     headline = `${plural(changes.length, 'field')} changed. See below how the linked ${chainLinks.map(le => esc(feedName(job, le.feed).toLowerCase())).join(', ')} explain it.`;
   } else if (changes.length) headline = `${plural(changes.length, 'field')} changed, and none of the reference data it uses changed: the change comes from this row's own inputs or calculation.`;
+  const isDup = FV && FV.dupKeys && FV.dupKeys.has(normKey(keyVals));
 
   app.innerHTML = `
     ${crumbs(job)}
-    <div class="pagehead"><div><h1>${esc(fname)} ${esc(dispKey(keyVals))} <span class="badge ${status}">${statusTxt(status)}</span></h1>
+    <div class="pagehead"><div><h1>${esc(fname)} ${esc(dispKey(keyVals))} <span class="badge ${status}">${statusTxt(status)}</span> ${annBadge(ann)}${isDup ? ' <span class="badge DUPLICATE">duplicate key</span>' : ''}</h1>
       <div class="sub">${keyCols.map((k, i) => `${esc(k)} = <b>${esc(keyVals[i])}</b>`).join(' · ')}</div></div>
-      <div class="row" style="margin:0"><a class="btn ghost" href="${esc(hashFrom({v: 'feed', f: fid, view: {tab: status === 'ONLY_A' ? 'onlyA' : status === 'ONLY_B' ? 'onlyB' : status === 'MATCH' ? 'equal' : 'changed', q: keyVals[0]}}))}">Show in ${esc(fname.toLowerCase())} grid</a></div></div>
+      <div class="row" style="margin:0">
+        ${hasIssue && r ? `<button type="button" class="btn" id="annrow" ${annDisabled(job)}>Review this row…</button>` : ''}
+        <button type="button" class="btn ghost" id="srcbtn" aria-expanded="false" aria-controls="srcpanel">Show full source rows (A / B)</button>
+        <a class="btn ghost" href="${esc(hashFrom({v: 'feed', f: fid, view: {tab: status === 'ONLY_A' ? 'onlyA' : status === 'ONLY_B' ? 'onlyB' : status === 'MATCH' ? 'equal' : 'changed', q: keyVals[0]}}))}">Show in ${esc(fname.toLowerCase())} grid</a></div></div>
+    ${!r && !exp.status ? `<div class="warnbox">This key is not among the stored rows of ${esc(fname.toLowerCase())}${(feedOf(job, fid) || {}).status === 'ON_DEMAND' ? '' : ' (it may be equal in both runs and not kept, or not exist)'}. You can still look up the source rows.</div>` : ''}
+    ${ann ? `<div class="annline">${annBadge(ann)} ${annText(ann)} <button type="button" class="btn link small" id="annhist">History</button></div>` : ''}
     ${warnings.map(u => `<div class="warnbox" role="alert"><b>Possible stale data.</b> ${esc(u.warning)}
       <a href="${esc(hashFrom({v: 'feed', f: u.feed, l: u.link, d: u.direction, g: u.groups, view: {tab: 'all'}}))}">See the ${fmtInt(u.rowsA)} ${esc(feedName(job, u.feed).toLowerCase())} rows</a></div>`).join('')}
     ${headline ? `<div class="infobox">${headline}</div>` : ''}
+    <section class="panel hide" id="srcpanel" aria-labelledby="h-src"><div class="panel-h"><h2 id="h-src">Source rows</h2>
+      <span class="small muted">Every column as read from the input files, including columns that are not compared.</span></div><div id="src"></div></section>
     <div class="grid-60">
       <section class="panel" aria-labelledby="h-chg"><div class="panel-h"><h2 id="h-chg">${status === 'DIFF' ? 'What changed' : 'Values'}</h2>
         ${r && r.cells ? '<label class="small"><input type="checkbox" id="allf"> show all fields</label>' : ''}</div>
@@ -1007,7 +1353,7 @@ async function showRow(job, seq) {
         <p class="small muted">Follow a link to see the related rows and their differences. A row can link to several datasets: pick the one to follow.</p>
         ${r ? linkList(job, r) : '<div class="small muted">Links are not available for this row.</div>'}
         ${usedBy.length ? `<h3 style="margin-top:14px">Used by</h3>${usedBy.map(u => `<div class="small" style="margin-bottom:6px">
-          <a href="${esc(hashFrom({v: 'feed', f: u.feed, l: u.link, d: u.direction, g: u.groups, view: {tab: u.issues ? '' : 'all'}}))}">${plural(Math.max(u.rowsA, u.rowsB), feedName(job, u.feed).toLowerCase() + ' row')}</a>
+          <a href="${esc(hashFrom({v: 'feed', f: u.feed, l: u.link, d: u.direction, g: u.groups, view: {tab: u.issues ? '' : 'all'}}))}">${plural(Math.max(u.rowsA || 0, u.rowsB || 0), feedName(job, u.feed).toLowerCase() + ' row')}</a>
           (${esc(u.label || '')}), <span class="${u.changedReferencing ? 'worse' : ''}">${fmtInt(u.changedReferencing)} changed</span>
           ${u.warning ? '<span class="badge STALE">possibly stale</span>' : ''}
           <div>${(u.samples || []).slice(0, 12).map(s => `<a class="chip" href="${esc(hashFrom({v: 'row', f: u.feed, k: s.key.join(SEP)}))}" title="${esc(s.status)}">${esc(dispKey(s.key))}${s.status !== 'EQUAL' ? ' •' : ''}</a>`).join('')}</div></div>`).join('')}` : ''}
@@ -1015,35 +1361,69 @@ async function showRow(job, seq) {
     </div>
     ${status !== 'MATCH' ? `<section class="panel" aria-labelledby="h-rc"><div class="panel-h"><h2 id="h-rc">Why did it change?</h2></div>
       ${rootCauses.length ? `<h3>Changed reference data this row uses</h3>
-        <p class="small muted">Each path starts at this row and follows its links to the reference row that changed (highlighted).</p>
+        <p class="small muted">Each path starts at this row and follows its links to the reference row that changed (highlighted). Review a root cause once and every row it explains is covered.</p>
         ${rootCauses.map(ch => `<div class="chain">${stepBox(job, subjStep, 'subject')}${ch.steps.map((s, j) => linkArrow(linkLabel(job, j ? ch.steps[j - 1].feed : fid, s.feed)) + stepBox(job, s, j === ch.steps.length - 1 ? 'root' : '')).join('')}</div>`).join('')}` : ''}
       ${chainLinks.length ? `<h3 style="margin-top:12px">Explained by linked rows</h3><div id="rwhy"></div>` : ''}
       <div id="upstream"></div>
       ${!rootCauses.length && !chainLinks.length ? `<div class="empty">${status === 'DIFF' ? 'No linked dataset of this row changed. The difference comes from the row itself (its own inputs or calculation).' : 'Nothing to trace for a row that exists on one side only. Check the linked data on the right.'}</div>` : ''}
     </section>` : ''}`;
-  // fields table
+  const refresh = () => { invalidateJob(job.id); route(); };
+  bindAnnButtons(app, job, refresh);
+  if ($('#annrow')) $('#annrow').onclick = () => annotateDialog(job, {type: 'ROW', feed: fid, key, label: fname.toLowerCase() + ' ' + dispKey(keyVals)}, refresh);
+  if ($('#annhist')) $('#annhist').onclick = () => annotationHistory(job, {feed: fid, key, label: fname + ' ' + dispKey(keyVals)});
+  $('#srcbtn').onclick = () => toggleSource(job, fid, key, rowRes);
   const renderFields = all => {
     const el = $('#fields');
     if (r && r.cells) {
-      const rows = found.columns.map((c, i) => ({c, cell: r.cells[i]})).filter(x => all || x.cell.m);
+      const rows = rowRes.columns.map((c, i) => ({c, cell: r.cells[i]})).filter(x => all || x.cell.m);
       el.innerHTML = rows.length ? `<table><thead><tr><th>Field</th><th class="num">Baseline (A)</th><th class="num">Test run (B)</th><th class="num">Change</th><th class="num">%</th><th>Rule</th></tr></thead><tbody>
         ${rows.map(({c, cell}) => { const t = tone(c.name, cell.d); return `<tr><td><b>${esc(c.name)}</b></td>
           <td class="${c.numeric ? 'num' : ''}">${esc(c.numeric ? fmtN(cell.a) : cell.a)}</td>
           <td class="${c.numeric ? 'num' : ''} ${cell.m ? 'cell-diff' : ''}"><b>${esc(c.numeric ? fmtN(cell.b) : cell.b)}</b></td>
-          <td class="num ${t}">${cell.d != null ? arrow(cell.d) + ' ' + esc(fmtD(cell.d)) : cell.m ? 'changed' : (cell.a !== cell.b ? '<span class="within">within tolerance</span>' : '')}</td>
+          <td class="num ${t}">${cell.d != null ? arrow(cell.d) + ' ' + esc(fmtD(cell.d)) : cell.m ? 'changed' : (cell.a !== cell.b ? '<span class="within">equal under the rule</span>' : '')}</td>
           <td class="num ${t}">${cell.p != null ? esc(fmtP(cell.p)) : ''}</td><td class="small muted">${esc(c.rule)}</td></tr>`; }).join('')}
         </tbody></table>` : '<div class="empty">No field differs.</div>';
     } else if (r && r.row) {
-      el.innerHTML = `<p class="small muted">${status === 'ONLY_A' ? 'Values in the baseline (A):' : 'Values in the test run (B):'}</p><dl class="kv">${(r.row || []).map((x, i) => `<dt>${esc((FV && FV.headers || [])[i] || 'column ' + (i + 1))}</dt><dd>${esc(x)}</dd>`).join('')}</dl>`;
-      loadSideHeaders(job, fid, status, r, el);
+      const hdr = rowRes.headers || (r.side === 'A' ? rowRes.headersA : rowRes.headersB) || [];
+      el.innerHTML = `<p class="small muted">${r.side === 'A' ? 'Values in the baseline (A); there is no matching row in the test run.' : 'Values in the test run (B); there is no matching row in the baseline.'}</p>
+        <dl class="kv">${r.row.map((x, i) => `<dt>${esc(hdr[i] || 'column ' + (i + 1))}</dt><dd class="${isNum(x) ? 'tnum' : ''}">${esc(isNum(x) && !/_id$|date|_ts$/i.test(hdr[i] || '') ? fmtN(x) : x)}</dd>`).join('')}</dl>`;
     } else if (changes.length) {
       el.innerHTML = `<div class="small">${changeList(changes, 50)}</div>`;
-    } else el.innerHTML = '<div class="empty">Row details are not stored for this key.</div>';
+    } else el.innerHTML = '<div class="empty">Row details are not stored for this key. Use "Show full source rows".</div>';
   };
   renderFields(false);
   upstreamEffect(job, fid, exp, seq);
   if ($('#allf')) $('#allf').onchange = e => renderFields(e.target.checked);
-  if (chainLinks.length) whyBlock($('#rwhy'), job, {feed: fid, key, label: fname + ' ' + dispKey(keyVals)}, {explain: {...exp, links: chainLinks}, openFirst: true});
+  if (chainLinks.length) whyBlock($('#rwhy'), job, {feed: fid, key, label: fname + ' ' + dispKey(keyVals), req: {feed: fid, key}},
+    {explain: {...exp, links: chainLinks}, openFirst: true, filter: le => chainLinks.some(c => c.link === le.link)});
+}
+
+/** Side-by-side source rows A and B (all columns, including ignored ones), from GET /source. */
+async function toggleSource(job, fid, key, rowRes) {
+  const panel = $('#srcpanel'), btn = $('#srcbtn');
+  const show = panel.classList.contains('hide');
+  panel.classList.toggle('hide', !show);
+  btn.setAttribute('aria-expanded', String(show));
+  btn.textContent = show ? 'Hide source rows' : 'Show full source rows (A / B)';
+  if (!show || $('#src').dataset.loaded) return;
+  $('#src').innerHTML = '<div class="loading">Reading the source files…</div>';
+  const [a, b] = await Promise.all(['A', 'B'].map(side => api(`/jobs/${job.id}/source` + qs({feed: fid, key, side})).catch(e => ({found: false, error: e.message}))));
+  const ign = new Set(((feedOf(job, fid) || {}).summary || {}).columnsIgnored || []);
+  const keyCols = new Set((rowRes && rowRes.keyColumns) || []);
+  const changed = new Set(((rowRes && rowRes.row && rowRes.row.changes) || []).map(c => c.column));
+  const hdr = [];
+  for (const x of [a, b]) for (const h of (x.headers || [])) if (!hdr.includes(h)) hdr.push(h);
+  const val = (x, h) => { if (!x.found) return null; const i = (x.headers || []).indexOf(h); return i < 0 ? undefined : (x.row || [])[i]; };
+  const meta = (x, label) => `<div class="small"><b>${label}</b>: ${x.found ? `${esc(x.file || '')} <span class="muted">${x.count > 1 ? '· ' + plural(x.count, 'row') + ' with this key (first shown)' : ''} · read from ${esc(x.source || '')}</span>`
+    : `<span class="muted">${esc(x.error || 'no row with this key')}</span>`}</div>`;
+  $('#src').dataset.loaded = '1';
+  $('#src').innerHTML = `${meta(a, 'Baseline (A)')}${meta(b, 'Test run (B)')}
+    <div class="tablewrap" style="max-height:520px;margin-top:8px"><table class="srct"><thead><tr><th>Column</th><th>Baseline (A)</th><th>Test run (B)</th><th>Note</th></tr></thead><tbody>
+    ${hdr.map(h => { const va = val(a, h), vb = val(b, h); const diff = a.found && b.found && va !== vb;
+      return `<tr class="${changed.has(h) ? 'chg' : ''}"><td><b>${esc(h)}</b></td><td class="mono">${va === undefined ? '<span class="muted">(no column)</span>' : va == null ? '' : esc(va)}</td>
+        <td class="mono ${diff ? 'cell-diff' : ''}">${vb === undefined ? '<span class="muted">(no column)</span>' : vb == null ? '' : esc(vb)}</td>
+        <td class="small muted">${keyCols.has(h) ? 'key' : ign.has(h) ? 'not compared' : changed.has(h) ? '<span class="worse">difference</span>' : diff ? 'equal under the rule' : ''}</td></tr>`; }).join('')}
+    </tbody></table></div>`;
 }
 
 /** How much this row moves the aggregate rows it rolls up into (e.g. a trade's share of its portfolio's RWA change). */
@@ -1058,27 +1438,15 @@ async function upstreamEffect(job, fid, exp, seq) {
     const le = (px.links || []).find(x => x.link === u.link);
     const rec = le && le.reconciliation;
     if (!rec) continue;
-    const m = rec.column, own = exp.deltas && exp.deltas[m] != null ? +exp.deltas[m] : (exp.status === 'ONLY_A' || exp.status === 'ONLY_B' ? null : 0);
-    let mine = own;
-    if (mine == null) { const d = le.drivers.find(d => (d.samples || []).some(k => k.join(SEP) === CUR.k)); mine = d ? null : 0; }
+    const m = rec.column, own = exp.deltas && exp.deltas[m] != null ? +exp.deltas[m] : null;
     const pd = +rec.parentDelta || 0;
     parts.push(`<div class="chain">${stepBox(job, {feed: fid, feedName: feedOf(job, fid).name, key: dispKey(exp.key), rawKey: CUR.k, status: exp.status, changes: []}, 'subject')}
       ${linkArrow('rolls up into')}
       <div class="step"><div class="f">${esc(feedName(job, u.feed))}</div><a class="key" href="${esc(hashFrom({v: 'row', f: u.feed, k: u.groups[0]}))}">${esc(dispKey(u.groups[0]))}</a>
-        <div class="ch"><span class="muted">${esc(m)}</span> <b class="${tone(m, pd)}">${fmtD(pd)}</b> in total${mine != null && pd ? `; this row ${fmtD(mine)} (<b>${fmtN(100 * mine / pd, 1)}%</b> of it)` : ''}</div></div></div>`);
+        <div class="ch"><span class="muted">${esc(m)}</span> <b class="${tone(m, pd)}">${fmtD(pd)}</b> in total${own != null && pd ? `; this row ${fmtD(own)} (<b>${fmtN(100 * own / pd, 1)}%</b> of it)` : ''}</div></div></div>`);
   }
   const el = $('#upstream');
   if (el && parts.length) el.innerHTML = `<h3 style="margin-top:12px">Effect on the rows it rolls up into</h3>${parts.join('')}`;
-}
-
-/** One-sided rows come without headers from the explain call; fetch them from the onlyA/onlyB page. */
-async function loadSideHeaders(job, fid, status, r, el) {
-  try {
-    const d = await api(`/jobs/${job.id}/rows` + qs({feed: fid, tab: status === 'ONLY_A' ? 'onlyA' : 'onlyB', size: 1}));
-    const hdr = d.headers || [];
-    el.innerHTML = `<p class="small muted">${status === 'ONLY_A' ? 'Values in the baseline (A); there is no matching row in the test run.' : 'Values in the test run (B); there is no matching row in the baseline.'}</p>
-      <dl class="kv">${r.row.map((x, i) => `<dt>${esc(hdr[i] || 'column ' + (i + 1))}</dt><dd>${esc(isNum(x) && !/_id$|date/i.test(hdr[i] || '') ? fmtN(x) : x)}</dd>`).join('')}</dl>`;
-  } catch { /* keep generic labels */ }
 }
 
 function linkLabel(job, from, to) {
@@ -1090,15 +1458,16 @@ function linkList(job, r) {
   const links = r.links || [];
   if (!links.length) return '<div class="small muted">This dataset has no links.</div>';
   return `<table><tbody>${links.map(lk => {
-    const node = {v: 'feed', f: lk.feed, l: lk.link, d: lk.direction, g: lk.groups, n: lk.issues ? (lk.rowsA <= 1 && lk.rowsB <= 1 ? 'changed' : lk.issues + ' with issues') : '', view: {tab: lk.issues ? '' : 'all'}};
+    const pending = lk.diffed === false;
+    const node = {v: 'feed', f: lk.feed, l: lk.link, d: lk.direction, g: lk.groups, n: lk.issues ? (lk.rowsA <= 1 && lk.rowsB <= 1 ? 'changed' : lk.issues + ' with issues') : '', view: {tab: lk.issues || pending ? '' : 'all'}};
     const disp = (lk.display || []).map(dispKey);
-    const single = lk.rowsA <= 1 && lk.rowsB <= 1 && disp.length === 1;
+    const single = pending ? disp.length === 1 : lk.rowsA <= 1 && lk.rowsB <= 1 && disp.length === 1;
     const rowHref = single ? hashFrom({v: 'row', f: lk.feed, k: lk.groups[0]}) : null;
     return `<tr><td>${lk.direction === 'down' ? '▸' : '▴'}</td>
       <td class="wrap"><b>${esc(lk.label || feedName(job, lk.feed))}</b><div class="small muted">${esc(feedName(job, lk.feed))} ${esc(disp.slice(0, 4).join(', '))}${disp.length > 4 ? ' …' : ''}</div></td>
-      <td class="num small">${single ? '' : `${fmtInt(lk.rowsA)} / ${fmtInt(lk.rowsB)} rows`}</td>
-      <td class="small ${lk.issues ? 'worse' : 'better'}">${lk.issues ? (single ? 'changed' : fmtInt(lk.issues) + ' with issues') : 'all match'}</td>
-      <td class="nowrap">${single && lk.issues ? `<a class="btn small ghost" href="${esc(rowHref)}">Why?</a> ` : ''}<a class="btn small" href="${esc(hashFrom(node))}">Open</a></td></tr>`;
+      <td class="num small">${single || pending ? '' : `${fmtInt(lk.rowsA)} / ${fmtInt(lk.rowsB)} rows`}</td>
+      <td class="small ${pending ? 'muted' : lk.issues ? 'worse' : 'better'}">${pending ? '<span class="od">diff on drill</span>' : lk.issues ? (single ? 'changed' : fmtInt(lk.issues) + ' with issues') : 'all match'}</td>
+      <td class="nowrap">${single && (lk.issues || pending) ? `<a class="btn small ghost" href="${esc(rowHref)}">${pending ? 'Diff and explain' : 'Why?'}</a> ` : ''}<a class="btn small" href="${esc(hashFrom(node))}">Open</a></td></tr>`;
   }).join('')}</tbody></table>`;
 }
 
@@ -1158,501 +1527,3 @@ async function showImpact(job, seq) {
   render();
 }
 
-// ================================================================ history & saved feeds
-async function showHistory() {
-  app.innerHTML = '<div class="loading">Loading…</div>';
-  let jobs;
-  try { jobs = await api('/jobs'); } catch (e) { app.innerHTML = `<div class="panel">${esc(e.message)}</div>`; return; }
-  app.innerHTML = `<div class="pagehead"><div><h1>Reconciliations</h1><div class="sub">Baseline (A) vs test run (B) comparisons, newest first.</div></div>
-      <div class="row" style="margin:0"><a class="btn" href="#/new">New reconciliation</a></div></div>
-    <div class="panel">${jobs.length ? `<table><thead><tr><th>Name</th><th>Run</th><th>Datasets</th><th>Started</th><th></th></tr></thead><tbody>
-    ${jobs.slice().sort((a, b) => String(b.created).localeCompare(String(a.created))).map(j => `<tr class="clickable" tabindex="0" data-id="${esc(j.id)}"><td><a href="#/job/${esc(j.id)}">${esc(j.name || '(unnamed)')}</a></td><td><span class="badge ${j.status}">${j.status}</span></td>
-      <td class="wrap">${(j.feeds || []).map(f => `<span class="chip">${esc(pretty(f.name || f.id))} ${f.status ? `<span class="badge ${f.status}">${f.status}</span>` : ''}</span>`).join(' ')}</td>
-      <td>${esc(new Date(j.created).toLocaleString(LOCALE))}</td><td class="muted small mono">${esc(j.id)}</td></tr>`).join('')}</tbody></table>`
-    : `<div class="empty"><p>No reconciliations yet.</p><p><a class="btn" href="#/new">Set one up</a> or click <b>Run demo</b> above to try the Basel sample (portfolio → trades → collateral → securities).</p></div>`}</div>`;
-  $$('tr[data-id]').forEach(tr => {
-    tr.onclick = () => location.hash = '#/job/' + tr.dataset.id;
-    tr.onkeydown = e => { if (e.key === 'Enter') location.hash = '#/job/' + tr.dataset.id; };
-  });
-}
-
-function ruleChips(f) {
-  return Object.entries(f.columns || {}).map(([k, r]) => `<span class="chip">${esc(k)}: ${esc(String(r.type).toLowerCase())}${r.type === 'NUMERIC'
-    ? (r.ignoreDecimals ? ', ignore decimals' : ' ±' + (r.tolerance || 0) + (r.tolerancePct != null ? ' / ' + r.tolerancePct + '%' : '') + (r.round != null ? ', round ' + r.round : ''))
-    : (r.caseInsensitive ? ', case-insensitive' : '')}${r.aggregate && r.aggregate !== 'AUTO' ? ', ' + r.aggregate.toLowerCase() : ''}</span>`).join('');
-}
-
-async function showFeeds() {
-  const feeds = await api('/feeds').catch(() => []);
-  app.innerHTML = `<div class="pagehead"><div><h1>Saved feeds</h1><div class="sub">Dataset definitions (format, key, column rules) you can pick when setting up a reconciliation.</div></div></div>
-    <div class="panel">${feeds.length ? `<table><thead><tr><th>Name</th><th>Delimiter</th><th>Key</th><th>Duplicates</th><th>Not compared</th><th>Column rules</th><th></th></tr></thead><tbody>
-    ${feeds.map(f => `<tr><td><b>${esc(f.name)}</b></td><td>${esc(f.delimiter === '\t' ? 'TAB' : f.delimiter)}</td><td>${esc((f.keyColumns || []).join(' + '))}</td>
-      <td>${f.allowDuplicateKeys ? 'consolidated' : 'unique key'}</td><td class="wrap">${esc((f.ignoreColumns || []).join(', '))}</td><td class="wrap">${ruleChips(f)}</td>
-      <td><button type="button" class="btn small danger" data-del="${esc(f.name)}">Delete</button></td></tr>`).join('')}</tbody></table>`
-    : '<div class="empty">No saved feeds yet. Use “Save feed definition” in the setup wizard.</div>'}</div>`;
-  $$('[data-del]').forEach(b => b.onclick = async () => {
-    if (!confirm('Delete saved feed "' + b.dataset.del + '"?')) return;
-    try { await api('/feeds/' + encodeURIComponent(b.dataset.del), {method: 'DELETE'}); showFeeds(); } catch (e) { toast(e.message, true); }
-  });
-}
-
-// ================================================================ setup wizard
-const TYPES = ['TEXT', 'NUMERIC', 'IGNORE'];
-const AGG_NUM = [['AUTO', 'Sum (default)'], ['SUM', 'Sum'], ['AVG', 'Average'], ['MIN', 'Min'], ['MAX', 'Max'], ['SET', 'Set of values'], ['FIRST', 'First row']];
-const AGG_TXT = [['AUTO', 'Set of values (default)'], ['SET', 'Set of values'], ['FIRST', 'First row']];
-let S = null;          // wizard state
-let savedFeeds = [];
-let uidSeq = 0;
-
-function newFeed() {
-  return {uid: ++uidSeq, id: '', cfg: {name: '', delimiter: 'auto', sheet: '', keyColumns: [], allowDuplicateKeys: false, defaultType: 'TEXT', defaultTolerance: 0,
-    trim: true, caseInsensitive: false, ignoreColumns: [], columns: {}}, a: null, b: null};
-}
-const feedIdOf = F => (F.id || F.cfg.name || 'feed' + F.uid).trim().replace(/[^A-Za-z0-9_-]/g, '_');
-
-async function showSetup(editJobId) {
-  S = {name: '', step: 1, feeds: [newFeed()], links: [], sel: 0, editOf: editJobId, tried: false};
-  app.innerHTML = '<div class="loading">Loading…</div>';
-  savedFeeds = await api('/feeds').catch(() => []);
-  if (editJobId) {
-    try {
-      const j = await loadJob(editJobId, true);
-      const s = j.setup;
-      S.name = s.name || '';
-      S.feeds = [];
-      for (const f of s.feeds || []) {
-        const F = newFeed();
-        F.id = f.id;
-        F.cfg = normaliseCfg(JSON.parse(JSON.stringify(f.config)));
-        const q = qs({delimiter: F.cfg.delimiter || 'auto', sheet: F.cfg.sheet || ''});
-        [F.a, F.b] = await Promise.all([api('/uploads/' + f.baseline + '/preview' + q).catch(() => null), api('/uploads/' + f.testrun + '/preview' + q).catch(() => null)]);
-        S.feeds.push(F);
-      }
-      if (!S.feeds.length) S.feeds = [newFeed()];
-      S.links = (s.links || []).map(l => ({from: l.from, to: l.to, fromColumns: [...l.fromColumns], toColumns: [...l.toColumns], label: l.label || ''}));
-    } catch (e) { toast('Could not load the earlier setup: ' + e.message, true); }
-  }
-  renderSetup();
-}
-
-function normaliseCfg(c) {
-  c.columns = c.columns || {}; c.ignoreColumns = c.ignoreColumns || []; c.keyColumns = c.keyColumns || [];
-  const map = {',': 'comma', '|': 'pipe', '\t': 'tab', ';': 'semicolon'};
-  if (map[c.delimiter]) c.delimiter = map[c.delimiter];
-  if (!c.delimiter) c.delimiter = 'auto';
-  return c;
-}
-
-// ---- validation
-function feedIssues(F, i) {
-  const out = [], n = F.cfg.name || 'Dataset ' + (i + 1);
-  if (!F.cfg.name) out.push(`Dataset ${i + 1}: give it a name`);
-  if (!F.a) out.push(`${n}: upload the baseline (A) file`);
-  if (!F.b) out.push(`${n}: upload the test run (B) file`);
-  if (F.a && F.b && !F.cfg.keyColumns.length) out.push(`${n}: tick at least one key column`);
-  const missing = F.cfg.keyColumns.filter(k => (F.a && !F.a.headers.includes(k)) || (F.b && !F.b.headers.includes(k)));
-  if (missing.length) out.push(`${n}: key column ${missing.join(', ')} is not in both files`);
-  const id = feedIdOf(F);
-  if (S.feeds.filter(x => feedIdOf(x) === id).length > 1) out.push(`${n}: another dataset has the same id "${id}"`);
-  return out;
-}
-function linkIssues(L, i) {
-  const out = [], n = `Link ${i + 1}`;
-  const A = S.feeds.find(F => feedIdOf(F) === L.from), B = S.feeds.find(F => feedIdOf(F) === L.to);
-  if (!A || !B) out.push(`${n}: pick both datasets`);
-  else if (A === B) out.push(`${n}: a dataset cannot link to itself`);
-  if (!L.fromColumns.length || L.fromColumns.some(c => !c)) out.push(`${n}: pick the column(s) on the "from" dataset`);
-  if (L.fromColumns.length !== L.toColumns.length || L.toColumns.some(c => !c)) out.push(`${n}: pick one "to" column for each "from" column`);
-  return out;
-}
-function allIssues() {
-  return {feeds: S.feeds.flatMap(feedIssues), links: S.links.flatMap(linkIssues)};
-}
-
-// ---- layout
-function renderSetup() {
-  const iss = allIssues();
-  const steps = [['Datasets', iss.feeds.length === 0], ['Links between datasets', iss.links.length === 0], ['Review and run', false]];
-  app.innerHTML = `
-    <div class="pagehead"><div><h1>${S.editOf ? 'Edit rules and re-run' : 'New reconciliation'}</h1>
-      <div class="sub">${S.editOf ? 'The files from the earlier run are reused. Upload new ones only to replace them.' : 'Compare a baseline run (A) with a test run (B) of one or more linked datasets.'}</div></div></div>
-    <div class="panel"><div class="row" style="margin:0">
-      <label class="f req" style="flex:1"><span>Reconciliation name</span><input type="text" id="r-name" placeholder="e.g. Basel RWA regression 2026-12-05" value="${esc(S.name)}"></label>
-    </div></div>
-    <div class="stepper" role="tablist" aria-label="Setup steps">${steps.map(([l, ok], i) => `<button type="button" role="tab" data-step="${i + 1}" class="${S.step === i + 1 ? 'on' : ''} ${ok && S.step !== i + 1 ? 'ok' : ''}" aria-selected="${S.step === i + 1}">
-      <span class="no">${ok && S.step !== i + 1 ? '✓' : i + 1}</span>${l}</button>`).join('')}</div>
-    <div id="step"></div>`;
-  $('#r-name').oninput = e => S.name = e.target.value;
-  $$('[data-step]').forEach(b => b.onclick = () => { S.step = +b.dataset.step; renderSetup(); });
-  if (S.step === 1) renderFeedsStep();
-  else if (S.step === 2) renderLinksStep();
-  else renderReviewStep();
-}
-
-function navButtons(prev, next) {
-  return `<div class="row" style="margin-top:12px">${prev ? `<button type="button" class="btn ghost" data-nav="${prev}">‹ Back</button>` : ''}<span class="spacer"></span>
-    ${next ? `<button type="button" class="btn" data-nav="${next}">Next ›</button>` : ''}</div>`;
-}
-function bindNav() { $$('[data-nav]').forEach(b => b.onclick = () => { S.step = +b.dataset.nav; renderSetup(); window.scrollTo(0, 0); }); }
-
-// ---- step 1: datasets
-function renderFeedsStep() {
-  const el = $('#step');
-  if (S.sel >= S.feeds.length) S.sel = S.feeds.length - 1;
-  el.innerHTML = `
-    <div class="feedtabs" role="tablist" aria-label="Datasets">${S.feeds.map((F, i) => {
-      const iss = feedIssues(F, i);
-      return `<button type="button" role="tab" class="feedtab ${i === S.sel ? 'on' : ''}" data-sel="${i}" aria-selected="${i === S.sel}">
-        <b>${i + 1}. ${esc(F.cfg.name || 'New dataset')}</b><div class="st ${iss.length ? 'bad' : ''}">${iss.length ? plural(iss.length, 'thing') + ' to fix' : 'ready · key ' + esc(F.cfg.keyColumns.join('+'))}</div></button>`;
-    }).join('')}
-      <button type="button" class="btn ghost" id="addfeed">+ Add dataset</button></div>
-    <p class="small muted" style="margin-top:-4px">Add datasets from the top level down, e.g. portfolio → trades → collateral → securities, plus any reference data (accounts, FX rates). The first dataset is where results start.</p>
-    <div id="feed"></div>
-    ${navButtons(0, 2)}`;
-  $$('[data-sel]').forEach(b => b.onclick = () => { S.sel = +b.dataset.sel; renderFeedsStep(); });
-  $('#addfeed').onclick = () => { S.feeds.push(newFeed()); S.sel = S.feeds.length - 1; renderFeedsStep(); };
-  bindNav();
-  renderFeed(S.feeds[S.sel]);
-}
-
-function delimOptions(v) {
-  const opts = [['auto', 'Auto-detect'], ['comma', 'Comma ,'], ['pipe', 'Pipe |'], ['tab', 'Tab'], ['semicolon', 'Semicolon ;']];
-  const custom = !opts.some(o => o[0] === v);
-  return opts.map(o => `<option value="${o[0]}" ${o[0] === v ? 'selected' : ''}>${o[1]}</option>`).join('')
-    + `<option value="__custom" ${custom ? 'selected' : ''}>Other…</option>`;
-}
-
-function renderFeed(F) {
-  const el = $('#feed');
-  const c = F.cfg;
-  const idx = S.feeds.indexOf(F);
-  const customDelim = !['auto', 'comma', 'pipe', 'tab', 'semicolon'].includes(c.delimiter);
-  const iss = S.tried ? feedIssues(F, idx) : [];
-  el.innerHTML = `<div class="panel">
-    <div class="panel-h"><h2>Dataset ${idx + 1}${c.name ? ': ' + esc(c.name) : ''}</h2>
-      ${S.feeds.length > 1 ? '<button type="button" class="btn small danger" id="rmfeed">Remove this dataset</button>' : ''}</div>
-    <div class="row">
-      <label class="f">Start from a saved feed<select class="saved"><option value="">— none —</option>
-        ${savedFeeds.map(f => `<option ${f.name === c.name ? 'selected' : ''}>${esc(f.name)}</option>`).join('')}</select></label>
-      <label class="f req"><span>Name</span><input type="text" class="fname ${S.tried && !c.name ? 'invalid' : ''}" value="${esc(c.name)}" placeholder="e.g. basel_trades"></label>
-      <label class="f" title="Short id used in links and URLs">Id<input type="text" class="fid" size="12" value="${esc(F.id)}" placeholder="${esc(feedIdOf(F))}"></label>
-      <label class="f">Delimiter<select class="delim">${delimOptions(c.delimiter)}</select></label>
-      <label class="f ${customDelim ? '' : 'hide'} cdelim-w">Custom delimiter<input type="text" class="cdelim" size="4" value="${customDelim ? esc(c.delimiter) : ''}"></label>
-      <label class="f">Excel sheet<input type="text" class="sheet" size="12" value="${esc(c.sheet || '')}" placeholder="first sheet"></label>
-    </div>
-    <div class="row">${fileBox('a', 'Baseline (A)', F.a)}${fileBox('b', 'Test run (B)', F.b)}</div>
-    <div class="row">
-      <label class="f">Columns without a rule are compared as<select class="dtype">${TYPES.slice(0, 2).map(t => `<option ${t === c.defaultType ? 'selected' : ''}>${t}</option>`).join('')}</select></label>
-      <label class="f">Default numeric tolerance<input type="number" step="any" min="0" class="dtol" value="${c.defaultTolerance || 0}"></label>
-      <label><input type="checkbox" class="dci" ${c.caseInsensitive ? 'checked' : ''}> Text case-insensitive by default</label>
-      <label><input type="checkbox" class="dtrim" ${c.trim !== false ? 'checked' : ''}> Trim spaces</label>
-    </div>
-    <div class="row"><label title="When many rows share the same key, they are folded into one row per key before comparing">
-      <input type="checkbox" class="dups" ${c.allowDuplicateKeys ? 'checked' : ''}> <b>Key is not unique</b>: consolidate rows that share a key
-      <span class="muted small">(text columns become a set of distinct values, numbers are summed/averaged/etc., and the row count per key is compared)</span></label></div>
-    ${iss.length ? `<ul class="issues">${iss.map(x => `<li>${esc(x)}</li>`).join('')}</ul>` : ''}
-    <div class="cols"></div>
-    <div class="row" style="margin-top:10px"><button type="button" class="btn ghost savefeed">Save feed definition</button>
-      <span class="muted small">Saves name, delimiter, key and column rules so the dataset can be picked next time.</span></div>
-  </div>`;
-  const q = s => $(s, el);
-  if (q('#rmfeed')) q('#rmfeed').onclick = () => {
-    if (!confirm('Remove dataset "' + (c.name || idx + 1) + '" and its links?')) return;
-    const id = feedIdOf(F);
-    S.feeds.splice(idx, 1);
-    S.links = S.links.filter(l => l.from !== id && l.to !== id);
-    renderFeedsStep();
-  };
-  q('.saved').onchange = e => {
-    const f = savedFeeds.find(x => x.name === e.target.value);
-    if (f) { F.cfg = normaliseCfg(JSON.parse(JSON.stringify(f))); refreshPreviews(F); }
-  };
-  const retab = () => { const t = $(`.feedtab[data-sel="${idx}"] b`); if (t) t.textContent = (idx + 1) + '. ' + (c.name || 'New dataset'); };
-  q('.fname').oninput = e => { const old = feedIdOf(F); c.name = e.target.value; renameFeedId(old, feedIdOf(F)); retab(); };
-  q('.fid').onchange = e => { const old = feedIdOf(F); F.id = e.target.value.trim(); renameFeedId(old, feedIdOf(F)); };
-  q('.delim').onchange = e => {
-    const v = e.target.value;
-    q('.cdelim-w').classList.toggle('hide', v !== '__custom');
-    if (v !== '__custom') { c.delimiter = v; refreshPreviews(F); }
-  };
-  q('.cdelim').onchange = e => { c.delimiter = e.target.value || 'auto'; refreshPreviews(F); };
-  q('.sheet').onchange = e => { c.sheet = e.target.value; refreshPreviews(F); };
-  q('.dtype').onchange = e => { c.defaultType = e.target.value; renderCols(F); };
-  q('.dtol').onchange = e => c.defaultTolerance = Math.max(0, +e.target.value || 0);
-  q('.dci').onchange = e => c.caseInsensitive = e.target.checked;
-  q('.dtrim').onchange = e => c.trim = e.target.checked;
-  q('.dups').onchange = e => { c.allowDuplicateKeys = e.target.checked; renderCols(F); };
-  for (const side of ['a', 'b']) {
-    q('.up-' + side).onchange = e => upload(F, side, e.target.files[0]);
-    q('.sp-' + side).onclick = () => serverFile(F, side, q('.sv-' + side).value);
-  }
-  q('.savefeed').onclick = async () => {
-    try {
-      if (!c.name) throw new Error('Give the dataset a name first');
-      await postJson('/feeds', feedPayload(F));
-      savedFeeds = await api('/feeds');
-      toast('Saved feed "' + c.name + '"');
-    } catch (e) { toast(e.message, true); }
-  };
-  renderCols(F);
-}
-
-function renameFeedId(oldId, newId) {
-  if (oldId === newId) return;
-  S.links.forEach(l => { if (l.from === oldId) l.from = newId; if (l.to === oldId) l.to = newId; });
-}
-
-function fileBox(side, label, p) {
-  return `<div class="file ${p ? 'ok' : ''}"><div class="muted small">${label}</div>
-    ${p ? `<div class="name">${esc(p.fileName)}</div><div class="muted small">${fmtN(p.bytes / 1024, 1)} KB · ${p.headers.length} columns
-      ${p.excel ? ' · Excel' : ' · delimiter ' + esc(p.delimiter === '\t' ? 'TAB' : p.delimiter)}</div>` : '<div class="muted">No file yet</div>'}
-    <input type="file" class="up-${side}" aria-label="Upload ${label} file" accept=".csv,.txt,.dat,.psv,.tsv,.xlsx,.xls,.xlsm">
-    <details class="small" style="margin-top:4px"><summary class="muted">or use a file on the server / shared path</summary>
-      <div class="row center" style="margin:4px 0 0"><input type="text" class="sv-${side}" size="30" placeholder="path under the server input folder" aria-label="Server file path for ${label}">
-      <button type="button" class="btn small ghost sp-${side}">Use</button></div></details></div>`;
-}
-
-async function afterFile(F, side, p) {
-  F[side] = p;
-  if (!F.cfg.name) {
-    F.cfg.name = p.fileName.replace(/\.[^.]+$/, '').replace(/[_-]?(baseline|testrun|test_run|test|base|prod|uat|a|b)$/i, '');
-  }
-  guessRules(F);
-  renderFeedsStep();
-}
-
-async function upload(F, side, file) {
-  if (!file) return;
-  const fd = new FormData();
-  fd.append('file', file);
-  fd.append('delimiter', F.cfg.delimiter);
-  if (F.cfg.sheet) fd.append('sheet', F.cfg.sheet);
-  toast('Uploading ' + file.name + '…');
-  try { await afterFile(F, side, await api('/uploads', {method: 'POST', body: fd})); } catch (e) { toast('Upload failed: ' + e.message, true); }
-}
-
-async function serverFile(F, side, path) {
-  if (!path) { toast('Enter a path first', true); return; }
-  try { await afterFile(F, side, await postJson('/uploads/server-file', {path, delimiter: F.cfg.delimiter, sheet: F.cfg.sheet || ''})); }
-  catch (e) { toast(e.message, true); }
-}
-
-async function refreshPreviews(F) {
-  for (const side of ['a', 'b']) {
-    if (!F[side]) continue;
-    try { F[side] = await api('/uploads/' + F[side].uploadId + '/preview' + qs({delimiter: F.cfg.delimiter, sheet: F.cfg.sheet || ''})); }
-    catch (e) { toast(e.message, true); }
-  }
-  renderFeedsStep();
-}
-
-function allColumns(F) {
-  const cols = [];
-  for (const p of [F.a, F.b]) if (p) for (const h of p.headers) if (!cols.includes(h)) cols.push(h);
-  return cols;
-}
-
-function guessRules(F) {
-  const c = F.cfg, p = F.a || F.b;
-  if (!p) return;
-  for (const h of p.headers) {
-    if (c.columns[h] || c.ignoreColumns.includes(h) || c.keyColumns.includes(h)) continue;
-    if (/^(load_ts|load_time|run_id|batch_id|job_id|timestamp|created_at|updated_at|inserted_at|etl_.*)$/i.test(h)) { c.ignoreColumns.push(h); continue; }
-    if (p.looksNumeric[h] && !/(_id|id|_code|code|date|_dt)$/i.test(h)) c.columns[h] = {type: 'NUMERIC', tolerance: c.defaultTolerance || 0};
-  }
-  if (!c.keyColumns.length) {
-    const base = (c.name || '').toLowerCase().replace(/^basel_/, '').replace(/s$/, '');
-    const k = p.headers.find(h => h.toLowerCase() === base + '_id') || p.headers.find(h => /^(id|trade_?id|deal_?id|.*_key)$/i.test(h)) || p.headers.find(h => /_id$/i.test(h));
-    if (k) c.keyColumns = [k];
-  }
-}
-
-function ruleOf(c, col) {
-  if (c.ignoreColumns.includes(col)) return {type: 'IGNORE'};
-  return c.columns[col] || {type: c.defaultType, tolerance: c.defaultTolerance, caseInsensitive: c.caseInsensitive, _default: true};
-}
-
-function renderCols(F) {
-  const el = $('#feed .cols');
-  const cols = allColumns(F);
-  const c = F.cfg;
-  if (!cols.length) { el.innerHTML = '<div class="infobox small">Upload both files to choose the key and the compare rule of each column.</div>'; return; }
-  const sample = (p, h) => { if (!p) return ''; const i = p.headers.indexOf(h); return i < 0 ? '<span class="worse small">missing</span>' : esc(p.rows[0] ? p.rows[0][i] : ''); };
-  el.innerHTML = `<h3>Key and column rules</h3><div class="tablewrap" style="max-height:440px"><table class="coltable"><thead><tr>
-    <th>Column</th><th>Sample A</th><th>Sample B</th><th>Key</th><th>Compare as</th><th>Tolerance (abs)</th><th>Tolerance %</th><th>Round to dp</th>
-    <th>Ignore decimals</th><th>Case-insensitive</th>${c.allowDuplicateKeys ? '<th>Consolidate rows by</th>' : ''}</tr></thead><tbody>
-    ${cols.map(h => {
-      const r = ruleOf(c, h), key = c.keyColumns.includes(h), num = r.type === 'NUMERIC', txt = r.type === 'TEXT';
-      return `<tr data-c="${esc(h)}" class="${key ? 'keyrow' : ''} ${r.type === 'IGNORE' ? 'ign' : ''}">
-        <td><b>${esc(h)}</b></td><td>${sample(F.a, h)}</td><td>${sample(F.b, h)}</td>
-        <td><input type="checkbox" data-k="key" ${key ? 'checked' : ''} aria-label="${esc(h)} is part of the key"></td>
-        <td>${key ? '<span class="muted">join key</span>' : `<select data-k="type" aria-label="Compare ${esc(h)} as">${TYPES.map(t => `<option ${t === r.type ? 'selected' : ''}>${t}</option>`).join('')}</select>`}</td>
-        <td>${num && !key ? `<input type="number" step="any" min="0" data-k="tolerance" value="${r.tolerance || 0}" aria-label="Absolute tolerance for ${esc(h)}">` : ''}</td>
-        <td>${num && !key ? `<input type="number" step="any" min="0" data-k="tolerancePct" value="${r.tolerancePct ?? ''}" placeholder="off" aria-label="Percent tolerance for ${esc(h)}">` : ''}</td>
-        <td>${num && !key ? `<input type="number" step="1" min="0" data-k="round" value="${r.round ?? ''}" placeholder="off" aria-label="Round ${esc(h)} to decimals">` : ''}</td>
-        <td>${num && !key ? `<input type="checkbox" data-k="ignoreDecimals" ${r.ignoreDecimals ? 'checked' : ''} aria-label="Ignore decimals of ${esc(h)}">` : ''}</td>
-        <td>${txt && !key ? `<input type="checkbox" data-k="caseInsensitive" ${r.caseInsensitive ? 'checked' : ''} aria-label="Case-insensitive ${esc(h)}">` : ''}</td>
-        ${c.allowDuplicateKeys ? `<td>${key || r.type === 'IGNORE' ? '' : `<select data-k="aggregate" aria-label="Consolidate ${esc(h)} by">${(num ? AGG_NUM : AGG_TXT).map(([v, l]) => `<option value="${v}" ${(r.aggregate || 'AUTO') === v ? 'selected' : ''}>${l}</option>`).join('')}</select>`}</td>` : ''}</tr>`;
-    }).join('')}</tbody></table></div>
-    <p class="muted small">Key columns join A and B (tick several for a composite key).${c.allowDuplicateKeys ? ' Rows sharing a key are consolidated first: one distinct value stays as it is, several become a set {x; y} and the sets are compared; numbers use the chosen aggregate; a row_count column is added.' : ''} Tolerance 0 = exact. A number matches if it is within the absolute <i>or</i> the % tolerance. Ignore decimals compares only the whole-number part. IGNORE excludes the column; run/load technical columns (load_ts, run_id, …) are set to IGNORE automatically.</p>`;
-  $$('tr[data-c]', el).forEach(tr => {
-    const h = tr.dataset.c;
-    $$('[data-k]', tr).forEach(inp => inp.onchange = () => {
-      const k = inp.dataset.k;
-      if (k === 'key') {
-        c.keyColumns = inp.checked ? [...c.keyColumns, h] : c.keyColumns.filter(x => x !== h);
-        renderCols(F); refreshFeedTab(F); return;
-      }
-      if (k === 'type') {
-        c.ignoreColumns = c.ignoreColumns.filter(x => x !== h);
-        if (inp.value === 'IGNORE') { c.ignoreColumns.push(h); delete c.columns[h]; }
-        else c.columns[h] = {...(c.columns[h] || {tolerance: c.defaultTolerance}), type: inp.value};
-        renderCols(F); return;
-      }
-      const r = c.columns[h] = {...ruleOf(c, h)};
-      delete r._default;
-      if (k === 'aggregate') r[k] = inp.value;
-      else if (inp.type === 'checkbox') r[k] = inp.checked;
-      else r[k] = inp.value === '' ? null : Math.max(0, +inp.value);
-      if (k === 'tolerance' && r[k] == null) r[k] = 0;
-    });
-  });
-}
-function refreshFeedTab(F) {
-  const i = S.feeds.indexOf(F), t = $(`.feedtab[data-sel="${i}"] .st`);
-  if (!t) return;
-  const iss = feedIssues(F, i);
-  t.className = 'st ' + (iss.length ? 'bad' : '');
-  t.textContent = iss.length ? plural(iss.length, 'thing') + ' to fix' : 'ready · key ' + F.cfg.keyColumns.join('+');
-}
-
-function feedPayload(F) {
-  const c = JSON.parse(JSON.stringify(F.cfg));
-  for (const k of Object.keys(c.columns)) { delete c.columns[k]._default; if (c.keyColumns.includes(k)) delete c.columns[k]; }
-  c.ignoreColumns = c.ignoreColumns.filter(x => !c.keyColumns.includes(x));
-  return c;
-}
-
-// ---- step 2: links
-function suggestLinks() {
-  const out = [];
-  const has = (L) => S.links.some(l => l.from === L.from && l.to === L.to && sameCols(l.fromColumns, L.fromColumns));
-  S.feeds.forEach((X, i) => S.feeds.forEach((Y, j) => {
-    if (i >= j) return;
-    const cx = allColumns(X), cy = allColumns(Y), kx = X.cfg.keyColumns, ky = Y.cfg.keyColumns;
-    let L = null;
-    if (ky.length && ky.every(k => cx.includes(k))) L = {from: feedIdOf(X), to: feedIdOf(Y), fromColumns: [...ky], toColumns: [...ky], label: pretty(Y.cfg.name) + ' used'};
-    else if (kx.length && kx.every(k => cy.includes(k))) L = {from: feedIdOf(X), to: feedIdOf(Y), fromColumns: [...kx], toColumns: [...kx], label: pretty(Y.cfg.name) + ' in ' + pretty(X.cfg.name).toLowerCase()};
-    if (L && !has(L)) out.push(L);
-  }));
-  return out;
-}
-
-function colSelect(F, val, attr) {
-  const cols = F ? allColumns(F) : [];
-  return `<select ${attr}><option value="">— column —</option>${cols.map(c => `<option ${c === val ? 'selected' : ''}>${esc(c)}</option>`).join('')}</select>`;
-}
-
-function renderLinksStep() {
-  const el = $('#step');
-  const feedOpts = v => `<option value="">— dataset —</option>` + S.feeds.map(F => `<option value="${esc(feedIdOf(F))}" ${feedIdOf(F) === v ? 'selected' : ''}>${esc(F.cfg.name || feedIdOf(F))}</option>`).join('');
-  const byId = id => S.feeds.find(F => feedIdOf(F) === id);
-  const sugg = suggestLinks();
-  el.innerHTML = `<div class="panel">
-    <div class="panel-h"><h2>Links between datasets</h2><button type="button" class="btn ghost" id="addlink">+ Add link</button></div>
-    <p class="small muted">A link says: a row of the <b>from</b> dataset relates to the rows of the <b>to</b> dataset whose <b>to</b> columns equal its <b>from</b> columns.
-      Examples: portfolio.portfolio_id → trades.portfolio_id (a portfolio's trades); trades.collateral_id → collateral.collateral_id (the collateral a trade uses);
-      trades.account_id → accounts.account_id; trades.currency → fx_rates.currency. A dataset can link to several reference datasets. Links let you drill from one result to the next and trace root causes.</p>
-    ${sugg.length ? `<div class="suggest"><b class="small">Suggested from matching column names:</b> ${sugg.map((L, i) => `<button type="button" class="btn small ghost" data-sugg="${i}">
-      + ${esc(byId(L.from).cfg.name)}.${esc(L.fromColumns.join('+'))} → ${esc(byId(L.to).cfg.name)}.${esc(L.toColumns.join('+'))}</button>`).join(' ')}</div>` : ''}
-    ${S.links.length ? S.links.map((L, i) => {
-      const iss = S.tried ? linkIssues(L, i) : [];
-      const n = Math.max(1, L.fromColumns.length);
-      return `<div class="linkrow" data-li="${i}">
-        <label class="f">From dataset<select data-k="from">${feedOpts(L.from)}</select></label>
-        <div class="f colpick"><span class="small muted">From column(s)</span>${Array.from({length: n}, (_, j) => colSelect(byId(L.from), L.fromColumns[j], `data-k="fc" data-j="${j}" aria-label="From column ${j + 1}"`)).join('')}
-          <button type="button" class="btn link small" data-k="addcol">+ another column</button></div>
-        <label class="f">To dataset<select data-k="to">${feedOpts(L.to)}</select></label>
-        <div class="f colpick"><span class="small muted">To column(s)</span>${Array.from({length: n}, (_, j) => colSelect(byId(L.to), L.toColumns[j], `data-k="tc" data-j="${j}" aria-label="To column ${j + 1}"`)).join('')}</div>
-        <label class="f">Label (optional)<input type="text" data-k="label" value="${esc(L.label)}" placeholder="e.g. Trades in portfolio"></label>
-        <button type="button" class="btn small danger" data-k="rm" aria-label="Remove link ${i + 1}">Remove</button>
-        ${iss.length ? `<ul class="issues" style="grid-column:1/-1">${iss.map(x => `<li>${esc(x)}</li>`).join('')}</ul>` : ''}
-      </div>`;
-    }).join('') : '<div class="empty">No links yet. Without links each dataset is compared on its own.</div>'}
-  </div>${navButtons(1, 3)}`;
-  bindNav();
-  $('#addlink').onclick = () => { S.links.push({from: '', to: '', fromColumns: [''], toColumns: [''], label: ''}); renderLinksStep(); };
-  $$('[data-sugg]').forEach(b => b.onclick = () => { S.links.push(sugg[+b.dataset.sugg]); renderLinksStep(); });
-  $$('.linkrow').forEach(row => {
-    const L = S.links[+row.dataset.li];
-    $$('[data-k]', row).forEach(inp => {
-      const k = inp.dataset.k;
-      if (k === 'rm') inp.onclick = () => { S.links.splice(+row.dataset.li, 1); renderLinksStep(); };
-      else if (k === 'addcol') inp.onclick = () => { L.fromColumns.push(''); L.toColumns.push(''); renderLinksStep(); };
-      else if (k === 'label') inp.oninput = () => L.label = inp.value;
-      else inp.onchange = () => {
-        if (k === 'from' || k === 'to') {
-          L[k] = inp.value;
-          // pre-fill columns: lookup the target key, or same-named columns
-          const A = byId(L.from), B = byId(L.to);
-          if (A && B && L.fromColumns.every(x => !x)) {
-            const ky = B.cfg.keyColumns, kx = A.cfg.keyColumns;
-            if (ky.length && ky.every(c => allColumns(A).includes(c))) { L.fromColumns = [...ky]; L.toColumns = [...ky]; }
-            else if (kx.length && kx.every(c => allColumns(B).includes(c))) { L.fromColumns = [...kx]; L.toColumns = [...kx]; }
-          }
-        } else {
-          const arr = k === 'fc' ? L.fromColumns : L.toColumns, j = +inp.dataset.j;
-          arr[j] = inp.value;
-          if (k === 'fc' && !L.toColumns[j] && allColumns(byId(L.to) || {a: null, b: null}).includes(inp.value)) L.toColumns[j] = inp.value;
-        }
-        renderLinksStep();
-      };
-    });
-  });
-}
-
-// ---- step 3: review & run
-function renderReviewStep() {
-  const el = $('#step');
-  const iss = allIssues();
-  const all = [...iss.feeds, ...iss.links];
-  if (!S.name.trim()) all.unshift('Give the reconciliation a name');
-  const pseudo = {feeds: S.feeds.map(F => ({id: feedIdOf(F), name: F.cfg.name || feedIdOf(F), keyColumns: F.cfg.keyColumns, summary: {}})),
-    links: S.links.filter(l => l.from && l.to).map((l, i) => ({...l, id: 'l' + i}))};
-  el.innerHTML = `<div class="grid-60">
-    <section class="panel"><h2>Datasets and links</h2>
-      ${lineageHtml(pseudo, {compact: true, static: true})}
-      <table style="margin-top:12px"><thead><tr><th>Dataset</th><th>Baseline (A)</th><th>Test run (B)</th><th>Key</th><th>Rules</th></tr></thead><tbody>
-      ${S.feeds.map(F => `<tr><td><b>${esc(F.cfg.name)}</b><div class="small muted">id ${esc(feedIdOf(F))}</div></td><td class="small">${esc(F.a ? F.a.fileName : '—')}</td><td class="small">${esc(F.b ? F.b.fileName : '—')}</td>
-        <td>${esc(F.cfg.keyColumns.join(' + '))}${F.cfg.allowDuplicateKeys ? '<div class="small muted">not unique: consolidated</div>' : ''}</td>
-        <td class="wrap small">${Object.keys(F.cfg.columns).length} column rules, ${F.cfg.ignoreColumns.length} ignored</td></tr>`).join('')}</tbody></table>
-      ${S.links.length ? `<h3 style="margin-top:12px">Links</h3><ul class="small">${S.links.map(l => `<li>${esc((S.feeds.find(F => feedIdOf(F) === l.from) || {cfg: {}}).cfg.name || l.from)}.${esc(l.fromColumns.join('+'))}
-        → ${esc((S.feeds.find(F => feedIdOf(F) === l.to) || {cfg: {}}).cfg.name || l.to)}.${esc(l.toColumns.join('+'))}${l.label ? ' <span class="muted">(' + esc(l.label) + ')</span>' : ''}</li>`).join('')}</ul>` : ''}
-    </section>
-    <section class="panel"><h2>Ready to run?</h2>
-      ${all.length ? `<p>Fix these first:</p><ul class="issues">${all.map(x => `<li>${esc(x)}</li>`).join('')}</ul>` : '<ul class="issues"><li class="ok">Everything is set.</li></ul>'}
-      <div class="row" style="margin-top:14px"><button type="button" class="btn" id="run" ${all.length ? 'disabled' : ''}>Run reconciliation</button>
-        <span class="small muted">Large files run in the background; you can leave the page.</span></div>
-    </section></div>${navButtons(2, 0)}`;
-  requestAnimationFrame(() => drawLineageEdges(pseudo, el));
-  bindNav();
-  $('#run').onclick = run;
-}
-
-async function run() {
-  S.tried = true;
-  const iss = allIssues();
-  if (!S.name.trim() || iss.feeds.length || iss.links.length) { toast('Some settings still need attention', true); renderSetup(); return; }
-  const setup = {
-    name: S.name.trim(),
-    feeds: S.feeds.map(F => ({id: feedIdOf(F), config: feedPayload(F), baseline: F.a.uploadId, testrun: F.b.uploadId})),
-    links: S.links.map(l => ({from: l.from, to: l.to, fromColumns: l.fromColumns, toColumns: l.toColumns, label: l.label || null}))
-  };
-  $('#run').disabled = true;
-  try {
-    const j = await postJson('/jobs', setup);
-    location.hash = '#/job/' + j.id;
-  } catch (e) { toast(e.message, true); $('#run').disabled = false; }
-}
-
-route();
