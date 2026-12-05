@@ -479,34 +479,45 @@ public class ReviewService implements JobService.JobListener {
         List<ReviewEvent> out = new ArrayList<>();
         int applied = 0, changed = 0, expired = 0;
         Set<String> used = new LinkedHashSet<>();
+        // per target: a rule whose reviewed difference matches wins over one that does not; then the most specific rule
+        record Pick(TemplateRule rule, RuleValues.Outcome outcome, int rank) {}
+        Map<String, Pick> picks = new LinkedHashMap<>();
         for (TemplateRule r : rules) {
             ReviewEvent.Target t = r.target;
             if (t == null || job.setup.feed(t.feed) == null || job.result(t.feed) == null) continue;
             if (RuleValues.expired(r)) { expired++; continue; }
+            int specificity = switch (t.type) { case "ROW", "CAUSE", "WARNING" -> 2; case "DRIVER" -> 1; default -> 0; };
             for (RuleValues.Outcome o : RuleValues.apply(job, r)) {
-                ReviewEvent e = new ReviewEvent();
-                e.id = newId();
-                e.kind = ReviewEvent.ANNOTATION;
-                e.jobId = job.id;
-                e.at = now;
-                e.author = "rule:" + r.id;
-                e.target = o.target();
-                e.ruleId = r.id;
-                e.template = tpl;
-                e.ticket = r.ticket;
-                if (o.mismatch() == null) {
-                    e.status = r.status;
-                    e.comment = r.comment;
-                    applied++;
-                } else {
-                    e.status = "OPEN";
-                    e.comment = "Rule matched but the difference changed: " + o.mismatch() + ". Not applied (rule: "
-                            + r.status + " – " + r.comment + ")";
-                    changed++;
-                }
-                used.add(r.id);
-                out.add(e);
+                int rank = (o.mismatch() == null ? 10 : 0) + specificity;
+                Pick p = picks.get(o.target().id());
+                if (p == null || rank > p.rank()) picks.put(o.target().id(), new Pick(r, o, rank));
             }
+        }
+        for (Pick p : picks.values()) {
+            TemplateRule r = p.rule();
+            RuleValues.Outcome o = p.outcome();
+            ReviewEvent e = new ReviewEvent();
+            e.id = newId();
+            e.kind = ReviewEvent.ANNOTATION;
+            e.jobId = job.id;
+            e.at = now;
+            e.author = "rule:" + r.id;
+            e.target = o.target();
+            e.ruleId = r.id;
+            e.template = tpl;
+            e.ticket = r.ticket;
+            if (o.mismatch() == null) {
+                e.status = r.status;
+                e.comment = r.comment;
+                applied++;
+            } else {
+                e.status = "OPEN";
+                e.comment = "Rule matched but the difference changed: " + o.mismatch() + ". Not applied (rule: "
+                        + r.status + " \u2013 " + r.comment + ")";
+                changed++;
+            }
+            used.add(r.id);
+            out.add(e);
         }
         append(job.id, out);
         if (!out.isEmpty() || expired > 0) {
