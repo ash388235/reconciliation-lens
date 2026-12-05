@@ -44,8 +44,8 @@ async function run() {
     assert(/Basel trades where portfolio_id = P003/.test(await text(page, 'h1')), 'scoped title');
     await page.waitForSelector('#fwhy .recon');
     assert(/Basel portfolio P003/.test(await text(page, '#fwhy')), 'why panel explains P003');
-    await page.locator('#grid tr', {hasText: 'TRD0000115'}).locator('.whybtn').click();
-    await page.waitForSelector('h1:has-text("TRD0000115")');
+    await page.locator('#grid tr', {hasText: 'TRD0000134'}).locator('.whybtn').click();
+    await page.waitForSelector('h1:has-text("TRD0000134")');
     await page.waitForSelector('.step.root');
     const root = await text(page, '.step.root');
     assert(/SEC0005/.test(root), 'root cause is security SEC0005: ' + root);
@@ -118,9 +118,10 @@ async function run() {
     await page.waitForSelector('.reviewbar');
     await page.waitForSelector('#why .cause .ann-EXPECTED');
     const rb = await text(page, '.reviewbar');
-    assert(/55 of 58/.test(rb), 'three rows explained: ' + rb);
+    assert(/54 of 58/.test(rb), 'three trades and (via its children) one portfolio explained: ' + rb);
+    assert(/Basel portfolio 7 of 8 unexplained/.test(rb), 'portfolio explained via children: ' + rb);
     // root cause (CAUSE) review from the chain
-    const sec = page.locator('#why .cause', {hasText: 'SEC0005: price'});
+    const sec = page.locator('#why .cause', {has: page.locator('.badge.REFERENCE_CHANGE'), hasText: 'SEC0005: price'});
     await sec.locator('.hd').click();
     await sec.locator('.bd [data-ann-cause][data-ann-key="SEC0005"]').first().click();
     await page.check('#annf input[value=EXPLAINED]');
@@ -158,6 +159,13 @@ async function run() {
     await page.go(`#/job/${job.id}`);
     await page.waitForSelector('#sof');
     await page.click('#sof [data-dec=APPROVED]');
+    await page.waitForSelector('#dlg[open] #cfm');
+    const msg = await text(page, '#dlg .cfm-msg');
+    assert(/rows with differences are still unexplained/.test(msg) && /RWA/.test(msg) && /unexplained in Basel portfolio/.test(msg), 'confirm names rows and amount: ' + msg);
+    await page.click('#cfm-no');
+    assert(await page.locator('.badge.SO-APPROVED').count() === 0, 'cancel does not approve');
+    await page.click('#sof [data-dec=APPROVED]');
+    await page.click('#cfm-yes');
     await page.waitForSelector('.badge.SO-APPROVED');
     assert(/Approved and locked/.test(await text(page, '#sopanel')), 'locked note');
     await page.waitForSelector('#why .cause .bd [data-ann-driver]');
@@ -181,6 +189,8 @@ async function run() {
     await page.click('#savetpl');
     await page.fill('#tpl-n', tplName);
     await page.fill('#tpl-c', 'first version');
+    assert(await page.locator('#tplf [data-src=securities][data-side=baseline]').count() === 1, 'source pattern per feed');
+    await page.fill('#tplf [data-src=securities][data-side=baseline]', '/nas/{date:yyyyMMdd}/securities_a.tsv');
     await page.click('#tplf button[type=submit]');
     await page.waitForSelector('#h-rules');
     assert(/v1/.test(await text(page, 'h1')), 'version 1');
@@ -191,17 +201,31 @@ async function run() {
     await page.fill('#rk', 'OWN:risk_weight_pct,rwa');
     await page.fill('#rc', 'Risk-weight methodology change (release R26.12)');
     await page.click('#rulef button[type=submit]');
+    await page.waitForSelector('#toast .err');
+    assert(/band/.test(await text(page, '#toast .err')), 'hand rule without a band is refused');
+    await page.selectOption('#rm', 'rwa');
+    await page.fill('#rmin', '-100000000');
+    await page.fill('#rmax', '100000000');
+    await page.fill('#rexp', '2099-12-31');
+    await page.click('#rulef button[type=submit]');
     await page.waitForSelector('#rules td:has-text("OWN:risk_weight_pct,rwa")');
+    assert(/rwa change/.test(await text(page, '#rules tbody tr')) && /expires 2099-12-31/.test(await text(page, '#rules tbody tr')), 'rule shows band and expiry');
+    const tpl = await api(BASE, '/templates/' + encodeURIComponent(tplName));
+    const secFeed = tpl.setup.feeds.find(f => f.id === 'securities');
+    assert(secFeed.baseline === '/nas/{date:yyyyMMdd}/securities_a.tsv', 'path pattern saved: ' + secFeed.baseline);
     // run with a new upload for securities baseline (same file content works) and a run name
     const tA = (await api(BASE, `/jobs/${job.id}`)).feeds.find(f => f.id === 'securities');
     await page.locator('select[data-f=securities][data-s=testrun]').selectOption('upload');
+    await page.locator('select[data-f=securities][data-s=baseline]').selectOption('upload');
     const fs = require('fs');
     const tmp = '/tmp/e2e_securities_testrun.tsv';
     const src = await api(BASE, `/jobs/${job.id}/source?feed=securities&key=SEC0005&side=B`);
     assert(src.found, 'source lookup');
     fs.copyFileSync(tA.testrun.location.replace(/^file:/, ''), tmp);
     await page.setInputFiles('input[type=file][data-f=securities][data-s=testrun]', tmp);
-    await page.waitForSelector('.srcpick .better');
+    fs.copyFileSync(tA.baseline.location.replace(/^file:/, ''), '/tmp/e2e_securities_baseline.tsv');
+    await page.setInputFiles('input[type=file][data-f=securities][data-s=baseline]', '/tmp/e2e_securities_baseline.tsv');
+    await page.waitForFunction(() => document.querySelectorAll('.srcpick .better').length >= 2);
     await page.fill('#run-n', 'E2E template run');
     await page.click('#run-go');
     await page.waitForURL(/#\/job\/\w{8}$/);
@@ -210,14 +234,27 @@ async function run() {
     assert(new RegExp('template ' + tplName).test(sub), 'job records template: ' + sub);
     await page.waitForSelector('#why .cause');
     const own = page.locator('#why .cause', {hasText: 'no linked reference change'});
-    assert(/Expected/.test(await own.innerText()), 'rule review applied to the risk-weight cause');
-    assert(/rule/.test(await own.locator('.ann').innerText()), 'badge says rule');
+    assert(/all explained/.test(await own.innerText()), 'rule review applied to the 16 risk-weight rows: ' + await own.innerText());
+    const tjob = page.url().split('/job/')[1];
+    const ruled = await api(BASE, `/jobs/${tjob}/rows`, {method: 'POST', body: {feed: 'trades', tab: 'issues', review: 'EXPECTED', size: 100}});
+    assert(ruled.total === 16 && ruled.rows.every(r => r.annotation && r.annotation.ruleId), 'rows reviewed by the rule (within its band): ' + ruled.total);
     await page.shot('08-template-run');
     // save as rule checkbox offered for template runs
     await own.locator('.hd').click();
     await own.locator('[data-ann-driver]').click();
     assert(await page.locator('#ann-rule').count() === 1, 'save-as-rule offered');
-    await page.click('#dlg [data-close]');
+    assert(await page.locator('#ann-rule-opts.hide').count() === 1, 'rule options hidden until ticked');
+    await page.check('#ann-rule');
+    await page.check('#annf input[name=band][value=pct]');
+    await page.fill('#band-pct', '5');
+    await page.fill('#rule-exp', '2099-06-30');
+    await page.check('#annf input[value=EXPECTED]');
+    await page.fill('#ann-c', 'Risk weights as reviewed, 5% drift allowed');
+    await page.click('#annf button[type=submit]');
+    await page.waitForSelector('#toast div:has-text("template rule")');
+    const rules = await api(BASE, '/templates/' + encodeURIComponent(tplName) + '/rules');
+    const fromReview = rules.find(r => r.band && r.band.pct === 5);
+    assert(fromReview && fromReview.expires === '2099-06-30' && Object.keys(fromReview.rows || {}).length === 16, 'rule keeps reviewed rows, band and expiry: ' + JSON.stringify(fromReview || rules).slice(0, 300));
   });
 
   await scenario('09 audit trail: events, filter by run, CSV', async open => {
@@ -257,8 +294,8 @@ async function run() {
     const btn = page.locator('#grid .drillbtn.pending').first();
     const col = (await btn.innerText()).match(/COL\d+/)[0];
     await btn.click();
-    await page.waitForSelector('#grid table');
-    assert(new RegExp(col).test(await text(page, '#grid')), 'collateral row diffed on demand: ' + col);
+    await page.waitForSelector(`h1:has-text("${col}")`);
+    await page.waitForSelector(`#grid td.key:has-text("${col}")`);
     const after = await api(BASE, `/jobs/${j.id}`);
     assert(after.feeds.find(f => f.id === 'collateral').diffedCount > before, 'diffedCount grew');
     await page.shot('10-on-demand');
@@ -308,6 +345,7 @@ async function run() {
     assert(/amount/.test(dq), 'parse errors by column');
     assert(await page.locator('#grid .badge.DUPLICATE').count() === 1, 'duplicate flagged in grid');
     assert(/1 \/ 0/.test(await text(page, '#coltable tr[data-col="amount"]')), 'column parse error count');
+    assert(/1 value excluded/.test(await text(page, '#coltable tr[data-col="amount"]')), 'excluded values next to the total');
     await page.shot('11-data-quality');
   });
 
@@ -333,13 +371,126 @@ async function run() {
     const href = `/api/jobs/${job.id}/export?feed=portfolio`;
     const r = await fetch(BASE + href);
     assert(r.ok && /spreadsheet/.test(r.headers.get('content-type') || ''), 'excel export');
+    // the UI downloads through fetch, so the export carries the user name (X-User) like every other request
+    await page.evaluate(() => localStorage.setItem('recon.userName', 'Erik Exporter'));
+    await page.go(`#/job/${job.id}/feed/portfolio`);
+    await page.waitForSelector('a[data-export]');
+    const reqP = page.waitForRequest(rq => /\/export/.test(rq.url()));
+    const dlP = page.waitForEvent('download');
+    await page.click('a[data-export]');
+    const rq = await reqP, dl = await dlP;
+    assert(rq.headers()['x-user'] === 'Erik Exporter', 'export request names the user: ' + JSON.stringify(rq.headers()));
+    assert(/\.xlsx$/.test(dl.suggestedFilename()), 'xlsx download: ' + dl.suggestedFilename());
+    await page.go('#/history');
+    await page.waitForSelector('#hist table');
     const n = await page.locator('#hist tbody tr').count();
     const id = await page.locator('#hist tbody tr:first-child').getAttribute('data-id');
     await page.click('#hist tbody tr:first-child [data-del]');
+    await page.waitForSelector('#dlg[open] #cfm');
+    await page.click('#cfm-no');
+    assert(await page.locator('#hist tbody tr').count() === n, 'cancel keeps the run');
+    await page.click('#hist tbody tr:first-child [data-del]');
+    await page.click('#cfm-yes');
     await page.waitForFunction(x => !document.querySelector(`#hist tr[data-id="${x}"]`), id);
     assert(await page.locator('#hist tbody tr').count() === n - 1, 'row removed');
     const g = await api(BASE, '/jobs/' + id, {allowError: true});
     assert(g.status === 404, 'job gone: ' + g.status);
+  });
+
+  await scenario('14 attribution: mixed and own changes, unaffected references, gross vs net', async open => {
+    const j = await demoJob();
+    const page = await open();
+    await page.go(`#/job/${j.id}/feed/trades?link=portfolio__trades&dir=down&g=P003`);
+    await page.waitForSelector('#fwhy .cause');
+    const why = await text(page, '#fwhy');
+    assert(/Reference \+ own change/.test(why), 'mixed cause shown: ' + why.slice(0, 300));
+    assert(/own change \(risk_weight_pct, rwa\)/.test(why), 'own change names its columns');
+    assert(!/COL0021/.test(why), 'COL0021 is not blamed for P003');
+    const mixed = page.locator('#fwhy .cause', {hasText: 'Reference + own change'});
+    assert(/SEC0005: price 101\.6274 → 93\.4972 \+ own change \(risk_weight_pct\)/.test(await mixed.locator('.lbl').innerText()), 'root change formatted: ' + await mixed.locator('.lbl').innerText());
+    await mixed.locator('.hd').click();
+    assert(/not split/.test(await text(page, '#fwhy .split-note')), 'split note');
+    // gross vs net: a note only when some share exceeds 100%
+    const shares = (await page.locator('#fwhy .impact .muted').allInnerTexts()).map(t => +((/(-?\d+)%/.exec(t) || [])[1] || 0));
+    assert((await page.locator('#fwhy .gross-note').count() > 0) === shares.some(x => Math.abs(x) > 100), 'gross note iff a share > 100%: ' + shares);
+    await page.go(`#/job/${j.id}/row/trades?k=TRD0000133`);
+    await page.waitForSelector('.infobox');
+    const own = await text(page, '.infobox');
+    assert(/own inputs/.test(own) && /COL0021/.test(own) && /not<\/?b?>? ?the cause|not the cause/.test(own.replace(/\s+/g, ' ')), 'unaffected reference explained: ' + own);
+    await page.go(`#/job/${j.id}/row/trades?k=TRD0000136`);
+    await page.waitForSelector('.infobox');
+    assert(/two reasons/.test(await text(page, '.infobox')), 'mixed row headline');
+    await page.shot('14-mixed');
+  });
+
+  await scenario('15 stale warnings: levels, review a warning, unexplained card filter', async open => {
+    const j = await demoJob();
+    const page = await open();
+    await page.go(`#/job/${j.id}`);
+    await page.waitForSelector('#stale-stale');
+    assert(/COL0021/.test(await text(page, '#stale-stale')), 'own-change collateral is possibly stale');
+    assert(!/COL0005/.test(await text(page, '#stale-stale')), 'upstream-driven rows are not in the stale box');
+    assert(/COL0005/.test(await text(page, '#stale-check')), 'upstream-driven rows are lower-priority checks');
+    await page.go(`#/job/${j.id}/row/collateral?k=COL0021`);
+    await page.waitForSelector('[data-ann-warning]');
+    await page.click('[data-ann-warning]');
+    await page.waitForSelector('#annf');
+    assert(/stale-data warning/.test(await text(page, '#dlg h2')), 'warning dialog');
+    await page.check('#annf input[value=EXPECTED]');
+    await page.fill('#ann-c', 'Haircut change is capped for these trades');
+    await page.click('#annf button[type=submit]');
+    await page.waitForSelector('.warnline:has-text("Warning reviewed")');
+    const anns = await api(BASE, `/jobs/${j.id}/annotations?feed=collateral&key=COL0021&type=WARNING`);
+    assert((anns.annotations || []).length === 1 && anns.annotations[0].target.driver === 'STALE:trades__collateral', 'WARNING annotation sent: ' + JSON.stringify(anns).slice(0, 200));
+    await page.go(`#/job/${j.id}`);
+    await page.waitForSelector('#stale-dismissed');
+    assert(/1 stale-data warning reviewed/.test(await text(page, '#stale-dismissed')), 'dismissed count');
+    assert(await page.locator('#stale-stale').count() === 0, 'no open stale warnings left');
+    // unexplained card lists exactly the unexplained rows
+    await page.go(`#/job/${j.id}/feed/trades`);
+    await page.waitForSelector('#card-unexpl');
+    const n = +(await page.locator('#card-unexpl .v').innerText()).replace(/\D/g, '');
+    await page.click('#card-unexpl');
+    await page.waitForURL(/review=unexplained/);
+    await page.waitForSelector('#grid .pager');
+    assert(new RegExp('\\b' + n + ' rows').test(await text(page, '#grid .pager')), 'grid lists the ' + n + ' unexplained rows: ' + await text(page, '#grid .pager'));
+    assert(await page.locator('#f-review').inputValue() === 'unexplained', 'review filter shown');
+    await page.shot('15-stale');
+  });
+
+  await scenario('16 wizard guesses: business key, decimal comma, dates, price without total', async open => {
+    const page = await open();
+    await page.go('#/new');
+    await page.fill('#r-name', 'E2E european csv');
+    await page.setInputFiles('.up-a', path.join(FIX, 'eu_base.csv'));
+    await page.waitForSelector('.file.ok .name:has-text("eu_base.csv")');
+    await page.setInputFiles('.up-b', path.join(FIX, 'eu_test.csv'));
+    await page.waitForSelector('.file.ok .name:has-text("eu_test.csv")');
+    const g = await text(page, '.guesses');
+    assert(/key account \+ isin/.test(g) && /lot_id looks like a technical row id/.test(g), 'business key, not lot_id: ' + g);
+    assert(/decimal comma detected/.test(g), 'decimal comma: ' + g);
+    assert(/share a key/.test(g), 'non-unique key hint');
+    assert(/trade_date: date/.test(g), 'date detected');
+    assert(await page.locator('tr[data-c="lot_id"] input[data-k=key]').isChecked() === false, 'lot_id not key');
+    assert(await page.locator('tr[data-c="trade_date"] select[data-k=type]').inputValue() === 'DATE', 'trade_date DATE');
+    assert(await page.locator('tr[data-c="price"] select[data-k=type]').inputValue() === 'NUMERIC', 'price numeric');
+    await page.check('.dups');
+    assert(await page.locator('tr[data-c="price"] select[data-k=aggregate]').inputValue() === 'AVG', 'price averaged when consolidating');
+    await page.click('[data-nav="2"]');
+    await page.click('[data-nav="3"]');
+    await page.click('#run');
+    await page.waitForURL(/#\/job\/\w{8}$/);
+    await page.waitForSelector('.reviewbar', {timeout: 20000});
+    const jid = page.url().split('/job/')[1];
+    const jj = await api(BASE, `/jobs/${jid}`);
+    const cfg = jj.setup.feeds[0].config;
+    assert(cfg.decimalSeparator === ',' && cfg.columns.price.rollup === 'NONE', 'setup sent: ' + JSON.stringify(cfg).slice(0, 200));
+    const sum = jj.feeds[0].summary;
+    const price = sum.columns.find(c => c.column === 'price');
+    assert(price.totalA == null, 'price has no total, so it is never the headline measure');
+    assert(sum.dataQuality.parseErrorsA === 0 && sum.dataQuality.parseErrorsB === 0, 'every value parsed: ' + JSON.stringify(sum.dataQuality).slice(0, 200));
+    const mv = sum.columns.find(c => c.column === 'market_value');
+    assert(+mv.totalDiff === 1825, 'market value change with decimal comma: ' + mv.totalDiff);
   });
 }
 

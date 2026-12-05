@@ -50,6 +50,8 @@ async function run() {
     await p2.waitForSelector('#sof [data-dec=APPROVED]');
     await p2.fill('#so-c', 'Reviewed with the analyst');
     await p2.click('#sof [data-dec=APPROVED]');
+    await p2.waitForSelector('#dlg[open] #cfm');   // unexplained rows: app dialog, not the browser's confirm()
+    await p2.click('#cfm-yes');
     await p2.waitForSelector('.reviewbar .badge.SO-APPROVED');
     await p2.shot('S3-approved');
   });

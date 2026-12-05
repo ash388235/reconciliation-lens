@@ -12,7 +12,8 @@ const ANN_STATUSES = [
   ['DEFECT', 'Defect', 'Wrong: the test run has a bug. Usually with a ticket.'],
   ['OPEN', 'Open', 'Being investigated. Comment optional.']];
 const ANN_TXT = Object.fromEntries(ANN_STATUSES.map(([k, l]) => [k, l]));
-const VIA_TXT = {ROW: 'on this row', DRIVER: 'on its cause', CAUSE: 'on its root cause', FEED: 'on the whole dataset'};
+const VIA_TXT = {ROW: 'on this row', DRIVER: 'on its cause', CAUSE: 'on its root cause', FEED: 'on the whole dataset',
+  CHILDREN: 'via its explained child rows', WARNING: 'on this warning'};
 
 function invalidateJob(id) { delete JOBS[id]; delete SIGNOFF[id]; }
 
@@ -48,6 +49,10 @@ function bindAnnButtons(el, job, onDone) {
     e.stopPropagation();
     annotateDialog(job, {type: 'DRIVER', feed: b.dataset.annFeed, driver: b.dataset.annDriver, label: 'cause “' + b.dataset.annLabel + '”'}, onDone);
   });
+  $$('[data-ann-warning]', el).forEach(b => b.onclick = e => {
+    e.stopPropagation();
+    annotateDialog(job, {type: 'WARNING', feed: b.dataset.annFeed, key: b.dataset.annKey, driver: b.dataset.annWarning, label: 'stale-data warning on ' + b.dataset.annLabel}, onDone);
+  });
   $$('[data-ann-cause]', el).forEach(b => b.onclick = e => {
     e.stopPropagation();
     annotateDialog(job, {type: 'CAUSE', feed: b.dataset.annCause, key: b.dataset.annKey, label: 'root cause ' + b.dataset.annLabel}, onDone);
@@ -58,7 +63,8 @@ const TYPE_HELP = {
   ROW: 'Applies to this row only.',
   DRIVER: 'Applies to every row this cause explains (now and, as a rule, in future runs of the template).',
   CAUSE: 'Applies to every row whose root causes are all reviewed, wherever the change travelled.',
-  FEED: 'Fallback for every row of this dataset that has no more specific review.'};
+  FEED: 'Fallback for every row of this dataset that has no more specific review.',
+  WARNING: 'Dismisses (Expected / Explained) or confirms (Defect / Open) this stale-data warning only. It does not change the review of the row\'s own difference.'};
 
 /**
  * Review dialog. target: {type: ROW|CAUSE|DRIVER|FEED, feed, key?, keys?, driver?, label}.
@@ -67,7 +73,7 @@ const TYPE_HELP = {
 function annotateDialog(job, target, onDone) {
   if (!can('ANALYST')) { toast('Reviewing needs the ANALYST role.', true); return; }
   if (jobLocked(job)) { toast('This reconciliation is approved and locked.', true); return; }
-  const ruleOk = !!job.template && (can('APPROVER') || can('ADMIN')) && !target.keys;
+  const ruleOk = !!job.template && (can('APPROVER') || can('ADMIN')) && target.type !== 'FEED';
   const n = target.keys ? target.keys.length : 1;
   openDialog(`<form id="annf" novalidate><h2 id="dlg-title">Review ${esc(target.label)}</h2>
     <p class="small muted">${esc(TYPE_HELP[target.type] || '')}${target.keys ? ` One annotation per row (${fmtInt(n)}).` : ''} Nothing is overwritten: a new review supersedes the previous one and the history is kept.</p>
@@ -78,11 +84,20 @@ function annotateDialog(job, target, onDone) {
     <div class="err small" id="ann-err" role="alert"></div>
     <label class="f"><span>Ticket (optional)</span><input type="text" id="ann-t" maxlength="100" placeholder="e.g. JIRA-1234"></label>
     ${ruleOk ? `<label class="small" style="display:block;margin-top:8px"><input type="checkbox" id="ann-rule"> Also save as a rule on template <b>${esc(job.template)}</b>
-      <span class="muted">(future runs of the template get this review automatically)</span></label>` : ''}
+      <span class="muted">(future runs get this review only for the same difference)</span></label>
+      <div id="ann-rule-opts" class="hide rule-opts">
+        <p class="small muted">The rule stores the reviewed A and B values of ${target.keys ? 'these ' + plural(n, 'row') : target.type === 'ROW' || target.type === 'WARNING' ? 'this row' : 'every row it covers now'}.
+          A future run gets the status only where the difference is the same; otherwise the row is marked Open with “rule matched but the difference changed”.</p>
+        <fieldset class="row" style="margin:4px 0"><legend class="small">Allowed drift of the difference</legend>
+          <label class="small"><input type="radio" name="band" value="exact" checked> exactly the reviewed values</label>
+          <label class="small"><input type="radio" name="band" value="abs"> within ± <input type="number" id="band-abs" min="0" step="any" size="8" aria-label="Absolute tolerance"></label>
+          <label class="small"><input type="radio" name="band" value="pct"> within ± <input type="number" id="band-pct" min="0" step="any" size="5" aria-label="Percent tolerance"> %</label></fieldset>
+        <label class="f small"><span>Expires (optional)</span><input type="date" id="rule-exp"></label></div>` : ''}
     <div class="dlg-actions"><button type="button" class="btn ghost" data-close>Cancel</button><button type="submit" class="btn" id="ann-ok">Save review</button></div></form>`, 'wide');
   const c = $('#ann-c'), lab = $('#annf .f.req');
   const sync = () => { const open = $('#annf input[name=st]:checked').value === 'OPEN'; lab.classList.toggle('req', !open); c.placeholder = open ? 'Optional for OPEN' : 'Why is this expected / what is wrong?'; };
   $$('#annf input[name=st]').forEach(r => r.onchange = sync);
+  if ($('#ann-rule')) $('#ann-rule').onchange = () => $('#ann-rule-opts').classList.toggle('hide', !$('#ann-rule').checked);
   c.focus();
   $('#annf').onsubmit = async e => {
     e.preventDefault();
@@ -92,7 +107,14 @@ function annotateDialog(job, target, onDone) {
     const body = {type: target.type, feed: target.feed, status, comment, ticket: $('#ann-t').value.trim() || null};
     if (target.keys) body.keys = target.keys; else if (target.key != null) body.key = target.key;
     if (target.driver) body.driver = target.driver;
-    if ($('#ann-rule') && $('#ann-rule').checked) { body.saveAsRule = true; body.template = job.template; }
+    if ($('#ann-rule') && $('#ann-rule').checked) {
+      body.saveAsRule = true; body.template = job.template;
+      const bm = $('#annf input[name=band]:checked').value;
+      const bv = bm === 'abs' ? +$('#band-abs').value : bm === 'pct' ? +$('#band-pct').value : null;
+      if (bm !== 'exact' && !(bv > 0)) { $('#ann-err').textContent = 'Enter the allowed drift (a positive number) or choose “exactly”.'; return; }
+      if (bm === 'abs') body.band = {abs: bv}; else if (bm === 'pct') body.band = {pct: bv};
+      if ($('#rule-exp').value) body.expires = $('#rule-exp').value;
+    }
     $('#ann-ok').disabled = true;
     try {
       const res = await postJson(`/jobs/${job.id}/annotations`, body);
@@ -122,6 +144,16 @@ function signoffBadge(so, big) {
   return `<span class="badge SO-${esc(st)} ${big ? 'big' : ''}" title="Sign-off: ${esc(txt)}${so && so.current ? ' by ' + esc(so.current.author) + ', ' + esc(fmtTime(so.current.at)) : ''}">${st === 'APPROVED' ? '🔒 ' : ''}${esc(txt)}</span>`;
 }
 
+/** "rwa +1.2M unexplained in Portfolio" for the top dataset's headline measure (empty when unknown). */
+function signoffUnexplainedText(job) {
+  try {
+    const top = topFeeds(job)[0], sum = (top && top.summary) || {}, ud = (sum.review && sum.review.unexplainedDeltas) || {};
+    const headM = (sum.columns || []).filter(c => c.numeric && c.totalDiff != null).sort((a, b) => measureRank(a.column) - measureRank(b.column))[0];
+    if (!headM || ud[headM.column] == null) return '';
+    return `${mName(headM.column)} ${fmtD(ud[headM.column])} of ${fmtD(headM.totalDiff)} unexplained in ${feedName(job, top.id)}`;
+  } catch { return ''; }
+}
+
 async function signoffPanel(el, job) {
   const so = await loadSignoff(job, true);
   const rv = job.review || {};
@@ -146,7 +178,13 @@ async function signoffPanel(el, job) {
   $$('[data-dec]', el).forEach(b => b.onclick = async () => {
     const decision = b.dataset.dec, comment = $('#so-c', el).value.trim();
     if (decision === 'REJECTED' && !comment) { $('#so-err', el).textContent = 'Give a reason to reject.'; $('#so-c', el).focus(); return; }
-    if (decision === 'APPROVED' && rv.unexplained && !confirm(`${plural(rv.unexplained, 'row')} are still unexplained. Approve anyway?`)) return;
+    if (decision === 'APPROVED' && rv.unexplained) {
+      const ud = signoffUnexplainedText(job);
+      const ok = await appConfirm(`${plural(rv.unexplained, 'row')} with differences ${rv.unexplained === 1 ? 'is' : 'are'} still unexplained${ud ? ' (' + ud + ')' : ''}. Approve and lock anyway?`,
+        {title: 'Approve with unexplained differences', okText: 'Approve and lock',
+          html: '<p class="small muted">Your comment is recorded with the sign-off. Locking stops further reviews until an approver rejects it.</p>'});
+      if (!ok) return;
+    }
     b.disabled = true;
     try {
       await postJson(`/jobs/${job.id}/signoff`, {decision, comment});
@@ -157,6 +195,18 @@ async function signoffPanel(el, job) {
 }
 
 // ---------------------------------------------------------------- misc
+// Excel exports go through fetch so they carry the same user header as every other request (security off: X-User).
+document.addEventListener('click', async e => {
+  const a = e.target.closest('a[data-export]');
+  if (!a || e.ctrlKey || e.metaKey || e.shiftKey) return;
+  e.preventDefault();
+  if (a.dataset.busy) return;
+  a.dataset.busy = '1';
+  const t = toast('Preparing the Excel file…');
+  try { const n = await downloadApi(a.dataset.export, 'reconciliation.xlsx'); t.remove(); toast('Downloaded ' + n); }
+  catch (err) { t.remove(); toast('Export failed: ' + err.message, true); }
+  finally { delete a.dataset.busy; }
+});
 document.addEventListener('click', e => {
   const b = e.target.closest('[data-copy]');
   if (!b) return;

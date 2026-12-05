@@ -31,7 +31,7 @@ async function showHistory() {
     $$('#hist [data-del]').forEach(b => b.onclick = async e => {
       e.stopPropagation();
       const j = jobs.find(x => x.id === b.dataset.del);
-      if (!confirm(`Delete reconciliation "${j.name}" (${j.id}) and its reviews? The audit trail keeps a record of the deletion.`)) return;
+      if (!await appConfirm(`Delete reconciliation "${j.name}" (${j.id}) and its reviews? The audit trail keeps a record of the deletion.`, {title: 'Delete reconciliation', okText: 'Delete', danger: true})) return;
       try { await delApi('/jobs/' + encodeURIComponent(j.id)); invalidateJob(j.id); jobs = jobs.filter(x => x.id !== j.id); toast('Deleted ' + j.id); render(filter); }
       catch (err) { toast(err.message, true); }
     });
@@ -62,27 +62,53 @@ async function showFeeds() {
       ${can('ADMIN') ? `<td><button type="button" class="btn small danger" data-del="${esc(f.name)}">Delete</button></td>` : ''}</tr>`).join('')}</tbody></table></div>`
     : '<div class="empty">No saved feeds yet. Use “Save feed definition” in the setup wizard.</div>'}</div>`;
   $$('[data-del]').forEach(b => b.onclick = async () => {
-    if (!confirm('Delete saved feed "' + b.dataset.del + '"?')) return;
+    if (!await appConfirm('Delete saved feed "' + b.dataset.del + '"?', {title: 'Delete saved feed', okText: 'Delete', danger: true})) return;
     try { await delApi('/feeds/' + encodeURIComponent(b.dataset.del)); showFeeds(); } catch (e) { toast(e.message, true); }
   });
 }
 
 // ================================================================ templates
+/** A path with the run's date in it becomes a pattern: 2026-12-05 → {date}, 20261205 → {date:yyyyMMdd}. */
+function datePattern(path, job) {
+  if (!path) return '';
+  if (/\{[^}]+\}/.test(path)) return path;
+  const p = path.replace(/(?<!\d)(20\d\d)-(0[1-9]|1[0-2])-([0-3]\d)(?!\d)/g, '{date}');
+  return p !== path ? p : path.replace(/(?<!\d)(20\d\d)(0[1-9]|1[0-2])([0-3]\d)(?!\d)/g, '{date:yyyyMMdd}');
+}
+
 function saveTemplateDialog(job) {
   openDialog(`<form id="tplf"><h2 id="dlg-title">Save as template</h2>
     <p class="small muted">Saves this reconciliation's setup (datasets, column rules, links, on-demand flags and its input files as default sources)
       as a named template. Saving under an existing name adds a new version. Run it later on new files, with placeholders such as <code>{date}</code> in paths.</p>
     <label class="f req"><span>Template name</span><input type="text" id="tpl-n" value="${esc(job.template || job.name.replace(/\s*\d{4}-\d{2}-\d{2}.*$/, ''))}" maxlength="100"></label>
     <label class="f"><span>Comment (what changed in this version)</span><textarea id="tpl-c" rows="2" maxlength="1000"></textarea></label>
+    <h3 style="margin-top:10px">Default sources for future runs</h3>
+    <p class="small muted">Path or URL pattern per dataset, so a nightly run picks up that night's files: <code>{date}</code> is the run date (yyyy-MM-dd),
+      <code>{date:yyyyMMdd}</code> any date pattern, <code>{name}</code> any parameter given at run time. Leave a box empty to keep this run's file
+      (uploaded files are kept as fixed defaults).</p>
+    <div class="tablewrap"><table class="tplsrc"><thead><tr><th>Dataset</th><th>Baseline (A)</th><th>Test run (B)</th></tr></thead><tbody>
+      ${job.feeds.map(f => `<tr><td><b>${esc(feedName(job, f.id))}</b></td>${['baseline', 'testrun'].map(sd => {
+        const s = f[sd] || {}, up = /\/uploads\//.test(s.location || '') || !s.location;
+        const cur = up ? '' : String(s.location || '').replace(/^file:/, '');
+        return `<td><input type="text" class="mono small" data-src="${esc(f.id)}" data-side="${sd}" value="${esc(datePattern(cur, job))}"
+          placeholder="${esc(up ? 'uploaded: ' + (s.fileName || 'file') : 'keep ' + (s.fileName || 'current'))}" aria-label="${esc(feedName(job, f.id) + ' ' + sd)} source pattern"></td>`;
+      }).join('')}</tr>`).join('')}</tbody></table></div>
     <div class="err small" id="tpl-err" role="alert"></div>
-    <div class="dlg-actions"><button type="button" class="btn ghost" data-close>Cancel</button><button type="submit" class="btn">Save template</button></div></form>`);
+    <div class="dlg-actions"><button type="button" class="btn ghost" data-close>Cancel</button><button type="submit" class="btn">Save template</button></div></form>`, 'wide');
   $('#tpl-n').focus();
   $('#tplf').onsubmit = async e => {
     e.preventDefault();
     const name = $('#tpl-n').value.trim();
     if (!name) { $('#tpl-err').textContent = 'Give the template a name.'; return; }
     try {
-      const t = await postJson('/templates', {name, comment: $('#tpl-c').value.trim(), fromJob: job.id});
+      const sources = {};
+      for (const i of $$('#tplf [data-src]')) {
+        const v = i.value.trim();
+        if (!v) continue;
+        if ((v.match(/\{/g) || []).length !== (v.match(/\}/g) || []).length) { $('#tpl-err').textContent = 'Unbalanced { } in ' + v; i.focus(); return; }
+        (sources[i.dataset.src] = sources[i.dataset.src] || {})[i.dataset.side] = v;
+      }
+      const t = await postJson('/templates', {name, comment: $('#tpl-c').value.trim(), fromJob: job.id, sources: Object.keys(sources).length ? sources : null});
       closeDialog();
       toast(`Saved template "${t.name}" version ${t.version}`);
       location.hash = '#/template/' + encodeURIComponent(t.name);
@@ -149,7 +175,7 @@ async function showTemplate(name, q) {
       <div id="rules"></div></section>`;
   requestAnimationFrame(() => drawLineageEdges({links: setup.links.map((l, i) => ({...l, id: l.id || 'l' + i}))}, app));
   if ($('#tpl-del')) $('#tpl-del').onclick = async () => {
-    if (!confirm(`Delete template "${name}" with all ${versions.length} versions and its rules? Runs made from it are kept.`)) return;
+    if (!await appConfirm(`Delete template "${name}" with all ${versions.length} versions and its rules? Runs made from it are kept.`, {title: 'Delete template', okText: 'Delete', danger: true})) return;
     try { await delApi('/templates/' + encodeURIComponent(name)); toast('Deleted template ' + name); location.hash = '#/templates'; } catch (e) { toast(e.message, true); }
   };
   renderRules(name, rules, setup);
@@ -166,10 +192,29 @@ function ruleTargetTxt(tg) {
   return `${f}whole dataset`;
 }
 
+/** Numeric columns of the template's feeds (for a hand rule's band). */
+function measureOptions(setup) {
+  const cols = new Set();
+  for (const f of setup.feeds) for (const [n, c] of Object.entries((f.config && f.config.columns) || {})) if (c && c.type === 'NUMERIC' && c.rollup !== 'NONE') cols.add(n);
+  const list = [...cols].sort((a, b) => measureRank(a) - measureRank(b));
+  return list.length ? list.map(c => `<option>${esc(c)}</option>`).join('') : '<option value="">(type a column)</option>';
+}
+/** When a rule applies: reviewed values (and band), or a hand-made band, and its expiry. */
+function ruleScopeTxt(r) {
+  const p = [];
+  const n = r.rows ? Object.keys(r.rows).length : 0;
+  if (n) p.push(`same difference as reviewed on ${plural(n, 'row')}`);
+  if (r.band && (r.band.abs != null || r.band.pct != null)) p.push(`within ${r.band.abs != null ? '± ' + fmtN(r.band.abs) : ''}${r.band.abs != null && r.band.pct != null ? ' or ' : ''}${r.band.pct != null ? '± ' + fmtN(r.band.pct) + ' %' : ''}`);
+  if (r.measure) p.push(`${esc(r.measure)} change ${r.minDelta != null ? '≥ ' + fmtN(r.minDelta) : ''}${r.minDelta != null && r.maxDelta != null ? ' and ' : ''}${r.maxDelta != null ? '≤ ' + fmtN(r.maxDelta) : ''}`);
+  if (!n && !r.measure) p.push('<span class="warnc">no reviewed values: matching rows are marked Open</span>');
+  const exp = r.expires ? `<div class="${r.expires < new Date().toISOString().slice(0, 10) ? 'warnc' : 'muted'}">expires ${esc(r.expires)}</div>` : '';
+  return p.join('; ') + exp;
+}
+
 function renderRules(name, rules, setup) {
   const el = $('#rules');
-  el.innerHTML = `${rules.length ? `<div style="overflow-x:auto"><table><thead><tr><th>Target</th><th>Status</th><th>Comment</th><th>Ticket</th><th>Created</th>${can('ADMIN') ? '<th><span class="sr">Actions</span></th>' : ''}</tr></thead><tbody>
-    ${rules.map(r => `<tr><td class="wrap">${ruleTargetTxt(r.target)}</td><td>${annBadge({status: r.status})}</td><td class="wrap">${esc(r.comment || '')}</td><td>${esc(r.ticket || '')}</td>
+  el.innerHTML = `${rules.length ? `<div style="overflow-x:auto"><table><thead><tr><th>Target</th><th>Status</th><th>Applies when</th><th>Comment</th><th>Ticket</th><th>Created</th>${can('ADMIN') ? '<th><span class="sr">Actions</span></th>' : ''}</tr></thead><tbody>
+    ${rules.map(r => `<tr><td class="wrap">${ruleTargetTxt(r.target)}</td><td>${annBadge({status: r.status})}</td><td class="wrap small">${ruleScopeTxt(r)}</td><td class="wrap">${esc(r.comment || '')}</td><td>${esc(r.ticket || '')}</td>
       <td class="small nowrap">${esc(r.author || '')} · ${esc(fmtTime(r.created))}${r.sourceJob ? `<div><a href="#/job/${esc(r.sourceJob)}">from run ${esc(r.sourceJob)}</a></div>` : ''}</td>
       ${can('ADMIN') ? `<td><button type="button" class="btn small danger" data-rdel="${esc(r.id)}">Delete</button></td>` : ''}</tr>`).join('')}</tbody></table></div>`
     : '<div class="empty">No rules yet. Review a cause or row in a run of this template and tick “Also save as a rule”, or add one here.</div>'}
@@ -180,10 +225,16 @@ function renderRules(name, rules, setup) {
       <label class="f">Status<select id="rs">${ANN_STATUSES.map(([k, l]) => `<option value="${k}">${l}</option>`).join('')}</select></label>
       <label class="f req" style="flex:1"><span>Comment</span><input type="text" id="rc"></label>
       <label class="f">Ticket<input type="text" id="rtk" size="12"></label>
+      <label class="f req"><span>Measure</span><select id="rm">${measureOptions(setup)}</select></label>
+      <label class="f"><span>Row change from</span><input type="number" step="any" id="rmin" size="10" placeholder="min"></label>
+      <label class="f"><span>to</span><input type="number" step="any" id="rmax" size="10" placeholder="max"></label>
+      <label class="f"><span>Expires</span><input type="date" id="rexp"></label>
       <button class="btn" type="submit">Add rule</button></form>
-      <p class="small muted">Multi-column keys: separate values with | (e.g. P003|EUR).</p></details>` : ''}`;
+      <p class="small muted">A rule added here has no reviewed values, so it needs a band: it gives its status only to rows whose change in the
+        measure lies between min and max (e.g. 0 to 5000). Other rows it targets are marked Open (“rule matched but the difference changed”).
+        Rules saved from a review instead store the reviewed values. Multi-column keys: separate values with | (e.g. P003|EUR).</p></details>` : ''}`;
   $$('[data-rdel]', el).forEach(b => b.onclick = async () => {
-    if (!confirm('Delete this rule? Runs already reviewed by it keep their reviews.')) return;
+    if (!await appConfirm('Delete this rule? Runs already reviewed by it keep their reviews.', {title: 'Delete rule', okText: 'Delete', danger: true})) return;
     try { await delApi(`/templates/${encodeURIComponent(name)}/rules/${encodeURIComponent(b.dataset.rdel)}`); renderRules(name, await api(`/templates/${encodeURIComponent(name)}/rules`), setup); }
     catch (e) { toast(e.message, true); }
   });
@@ -199,7 +250,10 @@ function renderRules(name, rules, setup) {
     const target = {type, feed: $('#rf').value};
     if (type === 'DRIVER') target.driver = k; else if (type !== 'FEED') target.key = k.split('|').map(x => x.trim()).join(SEP);
     try {
-      await postJson(`/templates/${encodeURIComponent(name)}/rules`, {target, status: $('#rs').value, comment, ticket: $('#rtk').value.trim() || null});
+      const mn = $('#rmin').value.trim(), mx = $('#rmax').value.trim();
+      if (!mn && !mx) { toast('Give the band of the row change (min and/or max).', true); $('#rmin').focus(); return; }
+      await postJson(`/templates/${encodeURIComponent(name)}/rules`, {target, status: $('#rs').value, comment, ticket: $('#rtk').value.trim() || null,
+        measure: $('#rm').value, minDelta: mn ? +mn : null, maxDelta: mx ? +mx : null, expires: $('#rexp').value || null});
       toast('Rule added');
       renderRules(name, await api(`/templates/${encodeURIComponent(name)}/rules`), setup);
     } catch (err) { toast(err.message, true); }

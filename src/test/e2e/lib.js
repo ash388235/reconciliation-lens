@@ -18,7 +18,7 @@ async function launch() {
   return browser;
 }
 
-/** New page (1366 wide) that records console errors and accepts confirm() dialogs. */
+/** New page (1366 wide) that records console errors. The app asks in its own dialogs; native dialogs (none expected) are accepted. */
 async function newPage(opts = {}) {
   const b = await launch();
   const ctx = await b.newContext({viewport: {width: 1366, height: 900}, httpCredentials: opts.user ? {username: opts.user, password: opts.password || 'pw'} : undefined, acceptDownloads: true});

@@ -36,13 +36,15 @@ async function showSetup(editJobId) {
         const F = newFeed();
         F.id = f.id;
         F.onDemand = !!f.onDemand;
+        F.derivedColumns = f.derivedColumns ? [...f.derivedColumns] : null;
         F.cfg = normaliseCfg(JSON.parse(JSON.stringify(f.config)));
         [F.a, F.b] = await Promise.all([previewOf(f.baseline, F.cfg), previewOf(f.testrun, F.cfg)]);
         F.aRef = isUploadId(f.baseline) && F.a ? null : f.baseline; F.bRef = isUploadId(f.testrun) && F.b ? null : f.testrun;
         S.feeds.push(F);
       }
       if (!S.feeds.length) S.feeds = [newFeed()];
-      S.links = (s.links || []).map(l => ({from: l.from, to: l.to, fromColumns: [...l.fromColumns], toColumns: [...l.toColumns], label: l.label || ''}));
+      S.links = (s.links || []).map(l => ({from: l.from, to: l.to, fromColumns: [...l.fromColumns], toColumns: [...l.toColumns], label: l.label || '',
+        dependentColumns: l.dependentColumns ? [...l.dependentColumns] : null}));
     } catch (e) { toast('Could not load the earlier setup: ' + e.message, true); }
   }
   renderSetup();
@@ -240,8 +242,8 @@ function renderFeed(F) {
       <span class="muted small">Saves name, format, key and column rules so the dataset can be picked next time${can('ADMIN') ? '' : ' (needs the ADMIN role)'}.</span></div>
   </div>`;
   const q = s => $(s, el);
-  if (q('#rmfeed')) q('#rmfeed').onclick = () => {
-    if (!confirm('Remove dataset "' + (c.name || idx + 1) + '" and its links?')) return;
+  if (q('#rmfeed')) q('#rmfeed').onclick = async () => {
+    if (!await appConfirm('Remove dataset "' + (c.name || idx + 1) + '" and its links?', {title: 'Remove dataset', okText: 'Remove', danger: true})) return;
     const id = feedIdOf(F);
     S.feeds.splice(idx, 1);
     S.links = S.links.filter(l => l.from !== id && l.to !== id);
@@ -266,7 +268,12 @@ function renderFeed(F) {
   q('.dtol').onchange = e => c.defaultTolerance = Math.max(0, +e.target.value || 0);
   q('.dci').onchange = e => c.caseInsensitive = e.target.checked;
   q('.dtrim').onchange = e => c.trim = e.target.checked;
-  q('.dups').onchange = e => { c.allowDuplicateKeys = e.target.checked; renderCols(F); };
+  q('.dups').onchange = e => {
+    c.allowDuplicateKeys = e.target.checked;
+    // consolidating: prices / ratios are averaged per key, not summed
+    if (c.allowDuplicateKeys) for (const [h, r] of Object.entries(c.columns)) if (r && r.type === 'NUMERIC' && RATIO_NAME.test(h) && (!r.aggregate || r.aggregate === 'AUTO')) { r.aggregate = 'AVG'; r.rollup = 'NONE'; }
+    renderCols(F);
+  };
   q('.ondemand').onchange = e => { F.onDemand = e.target.checked; };
   $$('[data-fk]', el).forEach(i => i.onchange = () => {
     const k = i.dataset.fk;
@@ -351,19 +358,113 @@ function allColumns(F) {
   return cols;
 }
 
+/** Sample values of a column from both previews (non-blank, trimmed). */
+function samplesOf(F, h) {
+  const out = [];
+  for (const p of [F.a, F.b]) {
+    if (!p) continue;
+    const i = p.headers.indexOf(h);
+    if (i < 0) continue;
+    for (const r of p.rows) { const v = String(r[i] ?? '').trim(); if (v) out.push({v, side: p === F.a ? 'A' : 'B', excel: !!p.excel}); }
+  }
+  return out;
+}
+const RE_INT = /^[-+]?\d+$/;
+const RE_DOT = /^[-+]?(\d{1,3}(,\d{3})+|\d+)?\.\d+$|^[-+]?\d{1,3}(,\d{3})+$/;        // 1234.5, 1,234.50, 1,234
+const RE_COMMA = /^[-+]?(\d{1,3}(\.\d{3})+|\d+)?,\d+$|^[-+]?\d{1,3}(\.\d{3})+$/;     // 1234,5, 1.234,50, 1.234
+const DATE_FMTS = [[/^\d{4}-\d{2}-\d{2}$/, 'yyyy-MM-dd'], [/^\d{4}\/\d{2}\/\d{2}$/, 'yyyy/MM/dd'], [/^\d{2}\.\d{2}\.\d{4}$/, 'dd.MM.yyyy'],
+  [/^\d{2}-[A-Za-z]{3}-\d{4}$/, 'dd-MMM-yyyy'], [/^\d{8}$/, 'yyyyMMdd']];
+/** Ratio / price-like measures: a total over rows means nothing, so no rollup (and never a headline measure). */
+const RATIO_NAME = /(price|px|rate|ratio|pct|percent|factor|weight|fx|yield|spread|haircut)$/i;
+const TECH_ID = /^(lot|line|row|seq|sequence|record|rec|entry|load|batch|run|file|msg|message|event)_?(id|no|nr|num|number)?$/i;
+
+/**
+ * First guesses for a new dataset from the preview rows: technical columns ignored, numbers (dot or decimal comma),
+ * dates and their formats, ratio-like measures without totals, and a business key (not a technical row id).
+ * Each guess is listed in F.hints so the user sees what was assumed.
+ */
 function guessRules(F) {
   const c = F.cfg, p = F.a || F.b;
   if (!p) return;
-  for (const h of p.headers) {
+  const hints = F.hints = F.hints || [];
+  const cols = allColumns(F);
+  const commaCols = [], dotCols = [];
+  for (const h of cols) {
     if (c.columns[h] || c.ignoreColumns.includes(h) || c.keyColumns.includes(h)) continue;
     if (/^(load_ts|load_time|run_id|batch_id|job_id|timestamp|created_at|updated_at|inserted_at|etl_.*)$/i.test(h)) { c.ignoreColumns.push(h); continue; }
-    if (p.looksNumeric[h] && !/(_id|id|_code|code|date|_dt)$/i.test(h)) c.columns[h] = {type: 'NUMERIC', tolerance: c.defaultTolerance || 0};
+    const vals = samplesOf(F, h).filter(x => !(c.nullTokens || ['NULL', 'N/A', 'NaN']).some(t => t.toLowerCase() === x.v.toLowerCase()));
+    if (!vals.length) continue;
+    // dates (before numbers: 20261205 is also an integer)
+    const fmts = new Set();
+    const isDate = vals.every(x => { const f = DATE_FMTS.find(([re]) => re.test(x.v)) || (/^\d{2}\/\d{2}\/\d{4}$/.test(x.v) ? [null, 'dd/MM/yyyy'] : null); if (f) fmts.add(f[1]); return !!f; });
+    if (isDate && (!fmts.has('yyyyMMdd') || /date|_dt$|day/i.test(h))) {
+      if (fmts.has('dd/MM/yyyy') && vals.some(x => /^\d{2}\/\d{2}/.test(x.v) && +x.v.slice(3, 5) > 12)) { fmts.delete('dd/MM/yyyy'); fmts.add('MM/dd/yyyy'); }
+      const r = {type: 'DATE', tolerance: 0};
+      const nonIso = [...fmts].filter(f => f !== 'yyyy-MM-dd');
+      if (nonIso.length) r.dateFormats = [...fmts];
+      c.columns[h] = r;
+      hints.push(`${h}: date${nonIso.length ? ' (' + [...fmts].join(', ') + ')' : ''}`);
+      continue;
+    }
+    if (/(_id|^id|_code|^code|_key)$/i.test(h)) continue;
+    const textVals = vals.filter(x => !x.excel || !RE_INT.test(x.v) && !/^[-+]?\d*\.\d+(E[-+]?\d+)?$/i.test(x.v));
+    const nComma = textVals.filter(x => RE_COMMA.test(x.v) && !RE_INT.test(x.v)).length;
+    const nDot = textVals.filter(x => RE_DOT.test(x.v) && !RE_INT.test(x.v)).length;
+    const numericLike = vals.every(x => RE_INT.test(x.v) || RE_DOT.test(x.v) || RE_COMMA.test(x.v) || /^[-+]?\d*\.\d+(E[-+]?\d+)?$/i.test(x.v) || /^\(?[-+]?[\d.,]+\)?%?$/.test(x.v));
+    if (!numericLike && !p.looksNumeric[h]) continue;
+    const r = {type: 'NUMERIC', tolerance: c.defaultTolerance || 0};
+    // a value like 1.234 is ambiguous: decide by the unambiguous ones (1234,5 / 1.234,50 vs 1234.5)
+    const commaOnly = textVals.filter(x => /,\d{1,2}$|,\d{4,}$|\.\d{3},/.test(x.v)).length;
+    const dotOnly = textVals.filter(x => /\.\d{1,2}$|\.\d{4,}$|,\d{3}\./.test(x.v)).length;
+    if (commaOnly && !dotOnly) commaCols.push(h); else if (nDot && !nComma) dotCols.push(h); else if (dotOnly) dotCols.push(h);
+    if (RATIO_NAME.test(h)) { r.rollup = 'NONE'; hints.push(`${h}: price / ratio, so no total (rollup none)`); }
+    c.columns[h] = r;
+  }
+  // decimal comma: feed-wide when no column uses a decimal dot, else per column
+  if (commaCols.length) {
+    if (!dotCols.length) {
+      if (c.decimalSeparator !== ',') hints.push(`decimal comma detected (${commaCols.slice(0, 4).join(', ')}): decimal separator set to “,” for the dataset`);
+      c.decimalSeparator = ',';
+    } else {
+      commaCols.forEach(h => { c.columns[h].decimalSeparator = ','; });
+      hints.push(`decimal comma in ${commaCols.join(', ')} (other columns use a dot): set per column`);
+    }
+  } else if ((F.a && F.a.delimiter === ';' || F.b && F.b.delimiter === ';') && c.decimalSeparator !== ',') {
+    hints.push('the file uses “;” as delimiter, which usually goes with a decimal comma: check Advanced → Decimal separator');
   }
   if (!c.keyColumns.length) {
-    const base = (c.name || '').toLowerCase().replace(/^basel_/, '').replace(/s$/, '');
-    const k = p.headers.find(h => h.toLowerCase() === base + '_id') || p.headers.find(h => /^(id|trade_?id|deal_?id|.*_key)$/i.test(h)) || p.headers.find(h => /_id$/i.test(h));
-    if (k) c.keyColumns = [k];
+    const key = guessKey(F, cols);
+    if (key.cols.length) {
+      c.keyColumns = key.cols;
+      hints.push(`key ${key.cols.join(' + ')}${key.why ? ' (' + key.why + ')' : ''}`);
+      if (key.dups) hints.push(`${key.dups} rows of the preview share a key ${key.cols.join(' + ')}: tick “Key is not unique” to consolidate them, or add a key column`);
+    }
   }
+}
+
+/** Business key: <name>_id, a trade / deal id, or business identifiers (account, isin …), never a technical row id (lot_id, line_no …). */
+function guessKey(F, cols) {
+  const c = F.cfg;
+  const base = (c.name || '').toLowerCase().replace(/^basel_/, '').replace(/s$/, '');
+  const tech = h => TECH_ID.test(h);
+  let k = cols.find(h => h.toLowerCase() === base + '_id' && !tech(h)) || cols.find(h => /^(id|trade_?id|deal_?id|contract_?id|position_?id|.*_key)$/i.test(h));
+  let out = k ? [k] : [];
+  let why = k ? '' : null;
+  if (!out.length) {
+    const biz = cols.filter(h => /^(account|account_?(id|no|number)|portfolio(_?id)?|book(_?id)?|desk_?id|entity(_?id)?|counterparty(_?id)?|customer(_?id)?|client(_?id)?|isin|cusip|sedol|figi|ticker|instrument(_?id)?|security(_?id)?|currency|ccy)$/i.test(h));
+    if (biz.length) { out = biz.filter(h => !/^(currency|ccy)$/i.test(h)).slice(0, 3); if (!out.length) out = biz.slice(0, 1); why = 'business identifiers' + (cols.some(tech) ? '; ' + cols.filter(tech).join(', ') + ' looks like a technical row id' : ''); }
+  }
+  if (!out.length) { k = cols.find(h => /_id$/i.test(h) && !tech(h)) || cols.find(h => /_id$/i.test(h)); if (k) out = [k]; }
+  // uniqueness in the preview (per side)
+  let dups = 0;
+  for (const p of [F.a, F.b]) {
+    if (!p || !out.length) continue;
+    const idx = out.map(h => p.headers.indexOf(h));
+    if (idx.some(i => i < 0)) continue;
+    const seen = new Set();
+    for (const r of p.rows) { const kk = idx.map(i => r[i]).join('\u0001'); if (seen.has(kk)) dups++; else seen.add(kk); }
+  }
+  return {cols: out, why, dups};
 }
 
 function ruleOf(c, col) {
@@ -382,7 +483,9 @@ function renderCols(F) {
   const c = F.cfg;
   if (!cols.length) { el.innerHTML = '<div class="infobox small">Upload both files to choose the key and the compare rule of each column.</div>'; return; }
   const sample = (p, h) => { if (!p) return ''; const i = p.headers.indexOf(h); return i < 0 ? '<span class="worse small">missing</span>' : esc(p.rows[0] ? p.rows[0][i] : ''); };
-  el.innerHTML = `<h3>Key and column rules</h3><div class="tablewrap" style="max-height:460px"><table class="coltable"><thead><tr>
+  el.innerHTML = `<h3>Key and column rules</h3>
+    ${(F.hints || []).length ? `<div class="infobox small guesses"><b>Guessed from the files</b> (change anything below): <ul>${[...new Set(F.hints)].map(x => `<li>${esc(x)}</li>`).join('')}</ul></div>` : ''}
+    <div class="tablewrap" style="max-height:460px"><table class="coltable"><thead><tr>
     <th>Column</th><th>Sample A</th><th>Sample B</th><th>Key</th><th>Compare as</th><th>Tolerance</th><th>Tolerance %</th><th>Round to dp</th>
     <th>Ignore decimals</th><th>Case-insensitive</th>${c.allowDuplicateKeys ? '<th>Consolidate rows by</th>' : ''}<th>More</th></tr></thead><tbody>
     ${cols.map(h => {
@@ -422,7 +525,11 @@ function renderCols(F) {
         }
         const r = c.columns[h] = {...ruleOf(c, h)};
         delete r._default;
-        if (k === 'aggregate') r[k] = inp.value;
+        if (k === 'aggregate') {
+          r[k] = inp.value;
+          // an averaged / min / max value has no meaningful total: no rollup, so it is never the headline measure
+          if (['AVG', 'MIN', 'MAX'].includes(inp.value) && r.rollup == null) { r.rollup = 'NONE'; toast(`${h}: ${inp.value.toLowerCase()} per key, so no total (rollup none)`); }
+        }
         else if (inp.type === 'checkbox') r[k] = inp.checked;
         else r[k] = inp.value === '' ? null : Math.max(0, +inp.value);
         if (k === 'tolerance' && r[k] == null) r[k] = 0;
@@ -552,10 +659,25 @@ function renderLinksStep() {
         <div class="f colpick"><span class="small muted">To column(s)</span>${Array.from({length: n}, (_, j) => colSelect(byId(L.to), L.toColumns[j], `data-k="tc" data-j="${j}" aria-label="To column ${j + 1}"`)).join('')}</div>
         <label class="f">Label (optional)<input type="text" data-k="label" value="${esc(L.label)}" placeholder="e.g. Trades in portfolio"></label>
         <button type="button" class="btn small danger" data-k="rm" aria-label="Remove link ${i + 1}">Remove</button>
+        ${isLookupLink(L) ? `<label class="f depcols" style="grid-column:1/-1"><span>Columns of ${esc((byId(L.from) || {cfg: {}}).cfg.name || 'the from dataset')} that depend on this reference (optional)</span>
+          <input type="text" data-k="dep" list="dep-${i}" value="${esc((L.dependentColumns || []).join(', '))}" placeholder="e.g. collateral_value · empty = worked out from the data">
+          <datalist id="dep-${i}">${allColumns(byId(L.from) || {a: null, b: null}).filter(c => !L.fromColumns.includes(c)).map(c => `<option value="${esc(c)}">`).join('')}</datalist>
+          <span class="small muted">Root-cause attribution: a ${esc((byId(L.from) || {cfg: {}}).cfg.name || 'from')} row is only blamed on a changed ${esc((byId(L.to) || {cfg: {}}).cfg.name || 'reference')} row
+            when one of these columns changed too (e.g. a trade's collateral_value for a collateral haircut). Leave empty to infer them from the run
+            (columns that move with the reference in most rows). Separate with commas.</span></label>` : ''}
         ${iss.length ? `<ul class="issues" style="grid-column:1/-1">${iss.map(x => `<li>${esc(x)}</li>`).join('')}</ul>` : ''}
       </div>`;
     }).join('') : '<div class="empty">No links yet. Without links each dataset is compared on its own.</div>'}
   </div>${navButtons(1, 3)}`;
+  const derivedFeeds = S.feeds.filter(F => S.links.some(l => l.from === feedIdOf(F) && isLookupLink(l)));
+  if (derivedFeeds.length) $('#step .panel').insertAdjacentHTML('beforeend', `<h3 style="margin-top:14px">Calculated columns (optional)</h3>
+    <p class="small muted">Columns computed from a row's own inputs and its reference data (e.g. rwa = ead × risk_weight_pct). They are not counted as the row's
+      “own” change when a reference row explains the move. Empty = worked out from the run.</p>
+    ${derivedFeeds.map(F => `<label class="f"><span>${esc(F.cfg.name || feedIdOf(F))}</span><input type="text" data-derived="${esc(feedIdOf(F))}" value="${esc((F.derivedColumns || []).join(', '))}" placeholder="e.g. rwa, ead"></label>`).join('')}`);
+  $$('[data-derived]').forEach(inp => inp.onchange = () => {
+    const F = S.feeds.find(x => feedIdOf(x) === inp.dataset.derived), v = inp.value.split(',').map(x => x.trim()).filter(Boolean);
+    if (F) F.derivedColumns = v.length ? v : null;
+  });
   bindNav();
   $('#addlink').onclick = () => { S.links.push({from: '', to: '', fromColumns: [''], toColumns: [''], label: ''}); renderLinksStep(); };
   $$('[data-sugg]').forEach(b => b.onclick = () => { S.links.push(sugg[+b.dataset.sugg]); renderLinksStep(); });
@@ -566,6 +688,7 @@ function renderLinksStep() {
       if (k === 'rm') inp.onclick = () => { S.links.splice(+row.dataset.li, 1); renderLinksStep(); };
       else if (k === 'addcol') inp.onclick = () => { L.fromColumns.push(''); L.toColumns.push(''); renderLinksStep(); };
       else if (k === 'label') inp.oninput = () => L.label = inp.value;
+      else if (k === 'dep') inp.onchange = () => { const v = inp.value.split(',').map(x => x.trim()).filter(Boolean); L.dependentColumns = v.length ? v : null; };
       else inp.onchange = () => {
         if (k === 'from' || k === 'to') {
           L[k] = inp.value;
@@ -585,6 +708,12 @@ function renderLinksStep() {
       };
     });
   });
+}
+
+/** A lookup link points at the full key of its target (trade → its collateral): only those get dependent columns. */
+function isLookupLink(L) {
+  const B = S.feeds.find(F => feedIdOf(F) === L.to);
+  return !!(B && L.toColumns.length && L.toColumns.every(Boolean) && sameCols(L.toColumns, B.cfg.keyColumns));
 }
 
 // ---- step 3: review & run
@@ -622,8 +751,10 @@ async function run() {
   if (!S.name.trim() || iss.feeds.length || iss.links.length) { toast('Some settings still need attention', true); renderSetup(); return; }
   const setup = {
     name: S.name.trim(),
-    feeds: S.feeds.map(F => ({id: feedIdOf(F), config: feedPayload(F), baseline: F.aRef || F.a.uploadId, testrun: F.bRef || F.b.uploadId, onDemand: !!F.onDemand && S.feeds.indexOf(F) > 0})),
-    links: S.links.map(l => ({from: l.from, to: l.to, fromColumns: l.fromColumns, toColumns: l.toColumns, label: l.label || null}))
+    feeds: S.feeds.map(F => ({id: feedIdOf(F), config: feedPayload(F), baseline: F.aRef || F.a.uploadId, testrun: F.bRef || F.b.uploadId, onDemand: !!F.onDemand && S.feeds.indexOf(F) > 0,
+      derivedColumns: F.derivedColumns && F.derivedColumns.length ? F.derivedColumns : null})),
+    links: S.links.map(l => ({from: l.from, to: l.to, fromColumns: l.fromColumns, toColumns: l.toColumns, label: l.label || null,
+      dependentColumns: l.dependentColumns && l.dependentColumns.length ? l.dependentColumns : null}))
   };
   $('#run').disabled = true;
   try {

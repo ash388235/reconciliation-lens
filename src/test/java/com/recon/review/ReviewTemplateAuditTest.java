@@ -215,6 +215,26 @@ class ReviewTemplateAuditTest {
         assertFalse(n.audit().read(null, "TEMPLATE_SAVED", 5).isEmpty());
     }
 
+    /** Save as template with path patterns per feed: the saved setup carries them as default sources. */
+    @Test
+    void saveAsTemplateWithPathPatterns() throws Exception {
+        Node n = node(false);
+        ReconJob first = demo(n, "alice");
+        TemplateService.SaveRequest sr = new TemplateService.SaveRequest();
+        sr.name = "Nightly";
+        sr.fromJob = first.id;
+        sr.sources = Map.of("trades", Map.of("baseline", "/nas/{date:yyyyMMdd}/trades_a.txt", "testrun", "s3://risk/{date}/trades_b.txt"));
+        Template t = CurrentUser.as("admin", () -> n.templates().save(sr));
+        ReconSetup.Feed tr = t.setup.feed("trades");
+        assertEquals("/nas/{date:yyyyMMdd}/trades_a.txt", tr.baseline);
+        assertEquals("s3://risk/{date}/trades_b.txt", tr.testrun);
+        assertEquals(first.setup.feed("portfolio").baseline, t.setup.feed("portfolio").baseline, "feeds without a pattern keep this run's file");
+        sr.sources = Map.of("nope", Map.of("baseline", "/x"));
+        assertThrows(IllegalArgumentException.class, () -> CurrentUser.as("admin", () -> n.templates().save(sr)));
+        sr.sources = Map.of("trades", Map.of("baseline", "/nas/{date/x.txt"));
+        assertThrows(IllegalArgumentException.class, () -> CurrentUser.as("admin", () -> n.templates().save(sr)));
+    }
+
     private String upload(Node n, String name, String content) throws Exception {
         return n.uploads().save(new java.io.ByteArrayInputStream(content.getBytes(java.nio.charset.StandardCharsets.UTF_8)), name).id();
     }

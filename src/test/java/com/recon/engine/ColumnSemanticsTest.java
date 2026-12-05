@@ -117,6 +117,19 @@ class ColumnSemanticsTest {
         assertEquals(0, new java.math.BigDecimal("1234.5").compareTo(CellComparer.parse("1,234.5")));
     }
 
+    /** An averaged / min / max column has no total over rows (so it is never a headline measure); a summed one does. */
+    @Test
+    void averagedColumnsHaveNoRollup() {
+        ColumnRule r = ColumnRule.of(ColumnRule.Type.NUMERIC);
+        assertEquals(ColumnRule.Rollup.SUM, r.effectiveRollup("qty"));
+        r.aggregate = ColumnRule.Aggregate.AVG;
+        assertEquals(ColumnRule.Rollup.NONE, r.effectiveRollup("price_avg"));
+        r.aggregate = ColumnRule.Aggregate.MAX;
+        assertEquals(ColumnRule.Rollup.NONE, r.effectiveRollup("qty"));
+        r.rollup = ColumnRule.Rollup.SUM;
+        assertEquals(ColumnRule.Rollup.SUM, r.effectiveRollup("qty"), "explicit rollup wins");
+    }
+
     @Test
     void numberEdgeCases() {
         ColumnRule n = num();

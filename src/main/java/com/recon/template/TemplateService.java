@@ -44,6 +44,11 @@ public class TemplateService {
         public String comment;
         public ReconSetup setup;
         public String fromJob;
+        /**
+         * Optional new default sources per feed id, e.g. {"trades": {"baseline": "/nas/{date:yyyyMMdd}/trades_a.csv",
+         * "testrun": "s3://risk/{date}/trades_b.csv"}}: paths with placeholders, so the template runs on tonight's files.
+         */
+        public Map<String, Map<String, String>> sources;
     }
 
     public Template save(SaveRequest req) {
@@ -54,6 +59,18 @@ public class TemplateService {
         s = copy(s);
         s.normalise();
         if (s.feeds.isEmpty()) throw new IllegalArgumentException("A template needs at least one feed");
+        if (req.sources != null)
+            for (var e : req.sources.entrySet()) {
+                ReconSetup.Feed f = s.feed(e.getKey());
+                if (f == null) throw new IllegalArgumentException("No feed " + e.getKey() + " in this setup");
+                for (String side : List.of("baseline", "testrun")) {
+                    String v = e.getValue() == null ? null : e.getValue().get(side);
+                    if (v == null || v.isBlank()) continue;
+                    if (v.chars().filter(c -> c == '{').count() != v.chars().filter(c -> c == '}').count())
+                        throw new IllegalArgumentException(e.getKey() + " " + side + ": unbalanced { } in " + v);
+                    if (side.equals("baseline")) f.baseline = v.trim(); else f.testrun = v.trim();
+                }
+            }
         s.template = null;
         s.templateVersion = null;
         Template t = new Template();

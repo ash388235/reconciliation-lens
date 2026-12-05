@@ -190,6 +190,44 @@ function closeDialog() {
   if (d.open) d.close();
   if (dlgReturn && dlgReturn.focus) try { dlgReturn.focus(); } catch { /* gone */ }
 }
+/**
+ * App dialog instead of the browser's confirm(): resolves true when the user confirms.
+ * opts: {title, okText, danger, html (extra body html)}.
+ */
+function appConfirm(message, opts = {}) {
+  return new Promise(resolve => {
+    let done = false;
+    const finish = v => { if (done) return; done = true; resolve(v); };
+    const d = openDialog(`<form method="dialog" id="cfm"><h2 id="dlg-title">${esc(opts.title || 'Please confirm')}</h2>
+      <p class="cfm-msg">${esc(message)}</p>${opts.html || ''}
+      <div class="dlg-actions"><button type="button" class="btn ghost" data-close id="cfm-no">Cancel</button>
+      <button class="btn${opts.danger ? ' danger' : ''}" type="submit" id="cfm-yes">${esc(opts.okText || 'OK')}</button></div></form>`);
+    d.addEventListener('close', () => finish(false), {once: true});
+    $('#cfm').onsubmit = e => { e.preventDefault(); finish(true); closeDialog(); };
+    $('#cfm-yes').focus();
+  });
+}
+/** Downloads an API file with the same headers as api() (X-User when security is off), via fetch + blob. */
+async function downloadApi(path, fallbackName) {
+  const headers = {};
+  if (ME.securityMode === 'none' && localName()) headers['X-User'] = localName();
+  const res = await fetch('/api' + path, {headers, credentials: 'same-origin'});
+  if (!res.ok) {
+    let msg = res.statusText || ('HTTP ' + res.status);
+    try { const b = JSON.parse(await res.text()); if (b && b.error) msg = b.error; } catch { /* not json */ }
+    throw new ApiError(msg, res.status);
+  }
+  const blob = await res.blob();
+  const cd = res.headers.get('Content-Disposition') || '';
+  const m = /filename\*?=(?:UTF-8'')?"?([^";]+)"?/i.exec(cd);
+  const name = m ? decodeURIComponent(m[1]) : fallbackName;
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url; a.download = name || 'download';
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 10000);
+  return name;
+}
 function qs(obj) {
   const q = new URLSearchParams();
   for (const [k, v] of Object.entries(obj)) {
@@ -315,7 +353,7 @@ function nodeHash(jobId, node, trail) {
   const ks = node.ks && node.ks.length ? keysToUrl(node.ks) : node.ksid ? {ksid: node.ksid} : {};
   return base + '/feed/' + encodeURIComponent(node.f) + qs({link: node.l, dir: node.l ? node.d : null, g: node.l ? node.g : null,
     link2: node.l2, dir2: node.l2 ? node.d2 : null, g2: node.l2 ? node.g2 : null, ...ks,
-    n: node.n, tab: v.tab, filter: v.filter, col: v.col, q: v.q, sort: v.sort, page: v.page || null, size: v.size && v.size !== 50 ? v.size : null, cols: v.cols, t});
+    n: node.n, tab: v.tab, filter: v.filter, review: v.review, col: v.col, q: v.q, sort: v.sort, page: v.page || null, size: v.size && v.size !== 50 ? v.size : null, cols: v.cols, t});
 }
 
 /** Hash for a page reached from the current page: the current page joins the trail (loops are cut). */
@@ -344,7 +382,7 @@ function route() {
     if (view === 'feed') {
       CUR = {job: jobId, v: 'feed', f: path[3], l: q.get('link') || null, d: q.get('dir') || 'down', g: q.getAll('g'),
         l2: q.get('link2') || null, d2: q.get('dir2') || 'down', g2: q.getAll('g2'), ks: keysFromUrl(q), n: q.get('n') || '',
-        view: {tab: q.get('tab') || '', filter: q.get('filter') || '', col: q.get('col') || '', q: q.get('q') || '', sort: q.get('sort') || '',
+        view: {tab: q.get('tab') || '', filter: q.get('filter') || '', review: q.get('review') || '', col: q.get('col') || '', q: q.get('q') || '', sort: q.get('sort') || '',
           page: +(q.get('page') || 0), size: +(q.get('size') || 50), cols: q.get('cols') || ''}};
       if (!CUR.l) { CUR.g = []; CUR.d = null; }
       if (!CUR.l2) { CUR.g2 = []; CUR.d2 = null; }
@@ -512,9 +550,28 @@ function stepBox(job, st, cls = '', opts = {}) {
 }
 const linkArrow = txt => `<div class="link-arrow" aria-hidden="true"><b>→</b>${esc(txt || '')}</div>`;
 
-/** Short headline for a driver, from the server's label and fields. */
+/** "Securities SEC0005: price 101.63 → 93.50" from a structured root change ({feed, key, status, changes, via}). */
+function rootChangeTxt(job, rc) {
+  const fn = pretty(feedOf(job, rc.feed) ? feedName(job, rc.feed) : (rc.feedName || rc.feed));
+  if (rc.status === 'ONLY_A') return `${fn} ${rc.key} removed`;
+  if (rc.status === 'ONLY_B') return `${fn} ${rc.key} added`;
+  const ch = (rc.changes || []).slice(0, 2).map(c => `${c.column} ${fmtN(c.a)} → ${fmtN(c.b)}`).join(', ');
+  return `${fn} ${rc.key}${ch ? ': ' + ch : ''}${(rc.changes || []).length > 2 ? ' …' : ''}`;
+}
+const rootViaTxt = (job, list) => [...new Set((list || []).flatMap(rc => (rc.via || []).map(v =>
+  `${feedOf(job, v.feed) ? feedName(job, v.feed) : v.feedName || v.feed} ${(v.keys || []).slice(0, 3).join(', ')}${(v.keys || []).length > 3 ? ' …' : ''}`)))].join('; ');
+
+/** Short headline for a driver, from the server's label and structured root changes. */
 function driverHeadline(job, d, childName) {
-  if (d.kind === 'REFERENCE_CHANGE') {
+  if (d.kind === 'MIXED' && d.rootChanges && d.rootChanges.length) {
+    return {title: `${d.rootChanges.map(rc => rootChangeTxt(job, rc)).join(' + ')} + own change (${(d.ownInputColumns || []).join(', ')})`,
+      via: rootViaTxt(job, d.rootChanges)};
+  }
+  if (d.kind === 'REFERENCE_CHANGE' && d.rootChanges && d.rootChanges.length) {
+    return {title: d.rootChanges.map(rc => rootChangeTxt(job, rc)).join(' + '), via: rootViaTxt(job, d.rootChanges)};
+  }
+  if (d.kind === 'DUPLICATE') return {title: `${childName} rows with a duplicate key`};
+  if (d.kind === 'REFERENCE_CHANGE' || d.kind === 'MIXED') {
     const m = /^(.*?)( \(via (.*)\))?$/.exec(d.label || '');
     const title = (m ? m[1] : d.label || '').replace(/^(\w+) /, (x, f) => pretty(feedOf(job, f) ? feedName(job, f) : f) + ' ');
     return {title, via: m && m[3] ? m[3] : ''};
@@ -522,9 +579,15 @@ function driverHeadline(job, d, childName) {
   if (d.kind === 'REMOVED') return {title: `${childName} removed in the test run`};
   if (d.kind === 'ADDED') return {title: `${childName} added in the test run`};
   if (d.kind === 'MOVED') return {title: d.from != null && d.to != null ? `${childName} moved from ${dispKey(d.from)} to ${dispKey(d.to)}` : d.label};
-  return {title: `${childName} values changed with no linked reference change`};
+  const oi = d.ownInputColumns || (d.driverId && d.driverId.startsWith('OWN:') ? d.driverId.slice(4).split(',') : []);
+  return {title: `${childName} own change${oi.length ? ' (' + oi.slice(0, 4).join(', ') + (oi.length > 4 ? ' …' : '') + ')' : ''}, no linked reference change drove it`};
 }
-const KIND_TXT = {REFERENCE_CHANGE: 'Reference data', OWN_CHANGE: 'Own change', ADDED: 'Added', REMOVED: 'Removed', MOVED: 'Moved'};
+const KIND_TXT = {REFERENCE_CHANGE: 'Reference data', OWN_CHANGE: 'Own change', MIXED: 'Reference + own change', DUPLICATE: 'Duplicate key',
+  ADDED: 'Added', REMOVED: 'Removed', MOVED: 'Moved'};
+const KIND_HELP = {REFERENCE_CHANGE: 'Only columns that depend on the changed reference row moved.',
+  OWN_CHANGE: 'The rows changed input columns of their own; no linked reference change explains them.',
+  MIXED: 'The rows moved because of the reference change AND their own inputs. The whole change is shown here, not split.',
+  DUPLICATE: 'The key appears more than once on one side. Values are not compared reliably.'};
 
 function ownColsHtml(d, max = 5) {
   const oc = d.ownColumns || [];
@@ -552,7 +615,9 @@ function causesHtml(ctx) {
   const maxAbs = Math.max(1e-9, ...le.drivers.map(d => Math.abs(+d.measureDelta || 0)));
   const total = ctx.parentDelta != null && +ctx.parentDelta ? +ctx.parentDelta : le.drivers.reduce((a, d) => a + (+d.measureDelta || 0), 0);
   const main = le.drivers.filter(d => +d.measureDelta !== 0), quiet = le.drivers.length - main.length;
-  return `<div class="causes">${le.drivers.map((d, i) => {
+  const gross = total && le.drivers.some(d => Math.abs(100 * (+d.measureDelta || 0) / total) > 100);
+  return `${gross ? `<p class="small muted gross-note" title="Each share is the cause's change divided by the net change of ${esc(mName(m))}. Causes that push in opposite directions offset each other, so a single cause can be more than 100% of the net change, and the shares do not add up to 100%.">Shares are of the net change: causes offset each other, so some exceed 100%. <span aria-hidden="true">ⓘ</span></p>` : ''}
+  <div class="causes">${le.drivers.map((d, i) => {
     const h = driverHeadline(job, d, childName);
     const md = +d.measureDelta || 0, t = tone(m, md);
     const w = Math.abs(md) / maxAbs * 50;
@@ -561,7 +626,7 @@ function causesHtml(ctx) {
       <button class="hd" type="button" aria-expanded="false">
         <span class="rank">${i + 1}</span>
         <span class="what"><span class="lbl">${esc(h.title)}</span>
-          <div class="meta"><span class="badge ${d.kind}">${KIND_TXT[d.kind] || d.kind}</span>
+          <div class="meta"><span class="badge ${d.kind}" title="${esc(KIND_HELP[d.kind] || '')}">${KIND_TXT[d.kind] || d.kind}</span>
             ${h.via ? ' via ' + esc(h.via) + ' · ' : ' · '}${plural(d.count, childName.toLowerCase() + ' row')}
             ${d.ownColumns && d.ownColumns.length ? ' · fields: ' + ownColsHtml(d) : ''}</div>
           <div class="meta">${annBadge(d.annotation)} ${reviewCountHtml(d.review)}</div></span>
@@ -596,6 +661,8 @@ function causeBodyHtml(ctx, d) {
   } else {
     parts.push(`<div class="chain">${subj}${linkArrow(le.label || 'contains')}${childBox}</div>`);
   }
+  if (d.splitNote) parts.push(`<div class="infobox small split-note">${esc(d.splitNote)} To explain these rows, review the reference root cause${(d.rootCauses || []).length > 1 ? 's' : ''} and the own change (${esc((d.ownInputColumns || []).join(', '))}), or review this cause as a whole.</div>`);
+  else if (d.kind === 'OWN_CHANGE' && d.ownInputColumns && d.ownInputColumns.length) parts.push(`<p class="small"><b>Own input columns:</b> ${d.ownInputColumns.map(c => `<span class="chip">${esc(c)}</span>`).join('')} <span class="muted">(columns derived from them are not counted)</span></p>`);
   if (d.kind === 'MOVED' && d.from != null) parts.push(`<p class="small">Link group in the baseline: <b>${esc(dispKey(d.from))}</b>; in the test run: <b>${esc(dispKey(d.to))}</b>.</p>`);
   if (deltas.length) parts.push(`<p class="small"><b>Total change over these ${esc(childName.toLowerCase())} rows:</b> ${deltas.map(([c, v]) => `<span class="chip">${esc(c)} <span class="${tone(c, v)}">${fmtD(v)}</span></span>`).join(' ')}</p>`);
   if (d.ownColumns && d.ownColumns.length) parts.push(`<p class="small"><b>Fields that changed on these rows:</b> ${ownColsHtml(d, 20)}</p>`);
@@ -702,6 +769,13 @@ async function whyBlock(el, job, subject, opts = {}) {
 }
 
 // ================================================================ overview
+/** "3 values excluded" note for a total: unparseable values of a numeric column are left out of its totals. */
+function exclNote(c, side) {
+  const a = +c.parseErrorsA || 0, b = +c.parseErrorsB || 0;
+  const n = side === 'A' ? a : side === 'B' ? b : a + b;
+  if (!n) return '';
+  return `<span class="excl-note" title="Unparseable values are left out of the total${side ? '' : ` (A ${fmtInt(a)}, B ${fmtInt(b)})`}: see Data quality">⚠ ${plural(n, 'value')} excluded</span>`;
+}
 function kpisHtml(job, feedId, sum, max = 6) {
   const cols = (sum.columns || []).filter(c => c.numeric && c.totalDiff != null)
     .sort((a, b) => measureRank(a.column) - measureRank(b.column) || (+b.totalDiff !== 0) - (+a.totalDiff !== 0));
@@ -714,7 +788,7 @@ function kpisHtml(job, feedId, sum, max = 6) {
     return `<a class="kpi" href="${esc(href)}" style="text-decoration:none;color:inherit" title="Rows where ${esc(c.column)} differs, biggest change first">
       <div class="n">${esc(mName(c.column))}</div>
       <div class="dv ${t}">${+c.totalDiff ? arrow(c.totalDiff) + ' ' : ''}${esc(fmtC(c.totalDiff, true))} <span class="pc ${t}">${esc(fmtP(c.totalDiffPct))}</span></div>
-      <div class="ab" title="${esc(fmtN(c.totalA))} → ${esc(fmtN(c.totalB))}">${esc(fmtC(c.totalA))} → ${esc(fmtC(c.totalB))} · ${plural(c.mismatches, 'row')} differ</div></a>`;
+      <div class="ab" title="${esc(fmtN(c.totalA))} → ${esc(fmtN(c.totalB))}">${esc(fmtC(c.totalA))} → ${esc(fmtC(c.totalB))} · ${plural(c.mismatches, 'row')} differ</div>${exclNote(c) ? `<div>${exclNote(c)}</div>` : ''}</a>`;
   }).join('')}</div>`;
 }
 
@@ -738,13 +812,13 @@ async function showOverview(job, seq) {
       <div class="row" style="margin:0">
         ${can('ANALYST') ? `<a class="btn ghost" href="#/edit/${esc(job.id)}">Edit rules and re-run</a>` : ''}
         ${can('ADMIN') ? `<button type="button" class="btn ghost" id="savetpl">Save as template</button>` : ''}
-        <a class="btn ghost" href="/api/jobs/${esc(job.id)}/export${qs({feed: top.id})}">Export ${esc(feedName(job, top.id))} to Excel</a></div>
+        <a class="btn ghost" data-export="/jobs/${esc(job.id)}/export${esc(qs({feed: top.id}))}" href="/api/jobs/${esc(job.id)}/export${qs({feed: top.id})}">Export ${esc(feedName(job, top.id))} to Excel</a></div>
     </div>
     <section class="reviewbar ${rv.unexplained ? 'open' : 'done'}" aria-label="Review status">
       <div class="big"><div class="v">${fmtInt(rv.unexplained || 0)}</div><div class="l">of ${plural(rv.rowsWithIssues || 0, 'row')} with differences <b>still unexplained</b></div></div>
       ${headM && topRv.unexplainedDeltas && topRv.unexplainedDeltas[headM.column] != null ? `<div class="big"><div class="v ${+topRv.unexplainedDeltas[headM.column] ? 'warnc' : 'better'}">${esc(fmtD(topRv.unexplainedDeltas[headM.column]))}</div>
         <div class="l">of the ${esc(fmtD(headM.totalDiff))} ${esc(feedName(job, top.id).toLowerCase())} ${esc(mName(headM.column))} change is unexplained</div></div>` : ''}
-      <div class="feedrev">${job.feeds.filter(f => f.summary && f.summary.review && f.summary.review.rowsWithIssues).map(f => `<a href="${esc(hashFrom({v: 'feed', f: f.id, view: {tab: 'issues'}}))}">${esc(feedName(job, f.id))}</a> ${reviewCountHtml(f.summary.review)}`).join('<br>') || '<span class="better">No differences to review.</span>'}</div>
+      <div class="feedrev">${job.feeds.filter(f => f.summary && f.summary.review && f.summary.review.rowsWithIssues).map(f => `<a href="${esc(hashFrom({v: 'feed', f: f.id, view: {tab: 'issues', review: f.summary.review.unexplained ? 'unexplained' : ''}}))}">${esc(feedName(job, f.id))}</a> ${reviewCountHtml(f.summary.review)}`).join('<br>') || '<span class="better">No differences to review.</span>'}</div>
       <div class="spacer"></div>
       <div><div class="small muted">Sign-off</div>${signoffBadge(so, true)}<div><a href="#signoff" class="small">${so.state === 'APPROVED' ? 'View sign-off' : can('APPROVER') ? 'Approve or reject' : 'Details'}</a></div></div>
     </section>
@@ -768,7 +842,7 @@ async function showOverview(job, seq) {
             ${od ? ` <span class="badge ON_DEMAND">ON DEMAND</span><div class="small muted">${fmtInt(f.diffedCount || 0)} keys diffed so far</div>` : ''}</td>
             <td>${s.dataQuality ? `<span class="badge DQ-${esc(s.dataQuality.verdict)}">${esc(s.dataQuality.verdict)}</span>` : ''}</td>
             <td class="num ${s.matchedWithDiffs ? 'worse' : ''}">${fmtInt(s.matchedWithDiffs)}</td><td class="num ${s.onlyInA ? 'worse' : ''}">${fmtInt(s.onlyInA)}</td><td class="num ${s.onlyInB ? 'worse' : ''}">${fmtInt(s.onlyInB)}</td>
-            <td class="num ${r.unexplained ? 'warnc' : ''}">${r.rowsWithIssues ? fmtInt(r.unexplained) : ''}</td></tr>`; }).join('')}
+            <td class="num ${r.unexplained ? 'warnc' : ''}">${r.rowsWithIssues ? (r.unexplained ? `<a href="${esc(hashFrom({v: 'feed', f: f.id, view: {tab: 'issues', review: 'unexplained'}}))}" title="List the unexplained rows">${fmtInt(r.unexplained)}</a>` : fmtInt(r.unexplained)) : ''}</td></tr>`; }).join('')}
           </tbody></table></div></section>
         <section class="panel" aria-labelledby="h-prov"><details id="prov"><summary><h2 id="h-prov" style="display:inline">Run details and input files</h2> <span class="small muted">who, when, version, file fingerprints</span></summary>
           ${provenanceHtml(job)}</details></section>
@@ -783,21 +857,30 @@ async function showOverview(job, seq) {
   const impacts = await Promise.all(refs.map(f => api(`/jobs/${job.id}/impact` + qs({feed: f.id, limit: 500})).then(r => [f, r]).catch(() => [f, []])));
   if (seq !== renderSeq) return;
   const stale = [];
-  impacts.forEach(([f, rows]) => rows.forEach(r => (r.usedBy || []).forEach(u => { if (u.warning) stale.push({f, r, u}); })));
-  if (stale.length) {
+  let dismissed = 0;
+  impacts.forEach(([f, rows]) => rows.forEach(r => (r.usedBy || []).forEach(u => { if (u.warning && u.warningDismissed) dismissed++; else if (u.warning) stale.push({f, r, u}); })));
+  const staleBox = (list, level) => {
     const byFeed = new Map();
-    stale.forEach(s => { if (!byFeed.has(s.f.id)) byFeed.set(s.f.id, []); byFeed.get(s.f.id).push(s); });
-    $('#stale').innerHTML = `<div class="warnbox" role="alert"><b>Possible stale data.</b> ${[...byFeed.entries()].map(([fid, list]) => {
-      const users = list.reduce((a, s) => a + (+s.u.rowsA || 0), 0);
-      return `${plural(list.length, feedName(job, fid).toLowerCase() + ' row')} changed (${list.slice(0, 5).map(s => `<a href="${esc(hashFrom({v: 'row', f: fid, k: s.r.rawKey}))}">${esc(dispKey(s.r.key))}</a>`).join(', ')}${list.length > 5 ? ', …' : ''})
-        but none of the ${plural(users, esc(feedName(job, list[0].u.feed).toLowerCase()) + " row")} that use ${list.length === 1 ? "it" : "them"} changed. They may not have been recalculated in the test run.
-        <a href="${esc(hashFrom({v: 'impact', f: fid}))}">Review ${esc(feedName(job, fid).toLowerCase())} impact</a>`;
-    }).join('<br>')}</div>`;
-  }
+    list.forEach(s => { if (!byFeed.has(s.f.id)) byFeed.set(s.f.id, []); byFeed.get(s.f.id).push(s); });
+    return [...byFeed.entries()].map(([fid, l]) => {
+      const users = l.reduce((a, s) => a + (+s.u.rowsA || 0), 0);
+      const keys = l.slice(0, 5).map(s => `<a href="${esc(hashFrom({v: 'row', f: fid, k: s.r.rawKey}))}">${esc(dispKey(s.r.key))}</a>`).join(', ') + (l.length > 5 ? ', …' : '');
+      const uname = esc(feedName(job, l[0].u.feed).toLowerCase());
+      return level === 'STALE'
+        ? `${plural(l.length, feedName(job, fid).toLowerCase() + ' row')} changed ${l.length === 1 ? 'its' : 'their'} own values (${keys}) but none of the ${plural(users, uname + ' row')} that use ${l.length === 1 ? 'it' : 'them'} changed. They may not have been recalculated in the test run.
+          <a href="${esc(hashFrom({v: 'impact', f: fid}))}">Review ${esc(feedName(job, fid).toLowerCase())} impact</a>`
+        : `${plural(l.length, feedName(job, fid).toLowerCase() + ' row')} changed only because of upstream reference data (${keys}) and the ${plural(users, uname + ' row')} using ${l.length === 1 ? 'it' : 'them'} did not move. Usually caps or floors.
+          <a href="${esc(hashFrom({v: 'impact', f: fid}))}">Check</a>`;
+    }).join('<br>');
+  };
+  const sStale = stale.filter(s => s.u.warningLevel !== 'CHECK'), sCheck = stale.filter(s => s.u.warningLevel === 'CHECK');
+  $('#stale').innerHTML = (sStale.length ? `<div class="warnbox" role="alert" id="stale-stale"><b>Possible stale data.</b> ${staleBox(sStale, 'STALE')}</div>` : '')
+    + (sCheck.length ? `<div class="checkbox small" id="stale-check"><b>Worth a check (lower priority).</b> ${staleBox(sCheck, 'CHECK')}</div>` : '')
+    + (dismissed ? `<div class="small muted" id="stale-dismissed">${plural(dismissed, 'stale-data warning')} reviewed and dismissed.</div>` : '');
   $('#refs').innerHTML = impacts.length ? impacts.map(([f, rows]) => {
     const s = f.summary || {};
     const od = f.status === 'ON_DEMAND';
-    const nStale = rows.filter(r => (r.usedBy || []).some(u => u.warning)).length;
+    const nStale = rows.filter(r => (r.usedBy || []).some(warnStale)).length;
     return `<div style="margin-bottom:12px"><div class="row center" style="margin-bottom:4px"><b>${esc(feedName(job, f.id))}</b>
         <span class="badge ${od ? 'ON_DEMAND' : s.status}">${od ? 'ON DEMAND' : esc(s.status)}</span>
         <span class="small muted">${od ? fmtInt(f.diffedCount || 0) + ' keys diffed so far · ' : ''}${plural(s.matchedWithDiffs || 0, 'changed row')}, ${fmtInt(s.onlyInA || 0)} removed, ${fmtInt(s.onlyInB || 0)} added${nStale ? ` · <span class="badge STALE">${nStale} possibly stale</span>` : ''}</span>
@@ -805,10 +888,32 @@ async function showOverview(job, seq) {
       ${rows.length ? `<table><tbody>${rows.slice(0, 4).map(r => `<tr class="clickable" data-href="${esc(hashFrom({v: 'row', f: f.id, k: r.rawKey}))}">
           <td class="key"><a href="${esc(hashFrom({v: 'row', f: f.id, k: r.rawKey}))}">${esc(dispKey(r.key))}</a></td>
           <td class="wrap small">${r.status === 'DIFF' ? (r.changes || []).slice(0, 2).map(c => `${esc(c.column)} ${esc(fmtN(c.a))} → <b>${esc(fmtN(c.b))}</b>`).join('; ') : `<span class="badge ${r.status}">${r.status === 'ONLY_A' ? 'removed' : 'added'}</span>`}</td>
-          <td class="num small">used by ${fmtInt(r.referencingRows)}${(r.usedBy || []).some(u => u.warning) ? ' <span class="badge STALE">stale?</span>' : ''}</td></tr>`).join('')}</tbody></table>
+          <td class="num small">used by ${fmtInt(r.referencingRows)}${(r.usedBy || []).some(warnStale) ? ' <span class="badge STALE">stale?</span>' : (r.usedBy || []).some(warnOpen) ? ' <span class="badge CHECK">check</span>' : ''}</td></tr>`).join('')}</tbody></table>
         ${rows.length > 4 ? `<div class="small muted">+${rows.length - 4} more</div>` : ''}` : `<div class="small muted">${od ? 'Changes appear here once rows are diffed (drill into them).' : 'No changes.'}</div>`}</div>`;
   }).join('') : '<div class="small muted">No dataset in this reconciliation is used as reference data.</div>';
   $$('#refs tr[data-href]').forEach(tr => tr.onclick = e => { if (e.target.tagName !== 'A') location.hash = tr.dataset.href; });
+}
+
+// ---------------------------------------------------------------- stale-data warnings
+// usedBy entries carry warningLevel STALE (the row changed its own values, users did not move) or CHECK (it changed only
+// because of upstream reference data, users did not move: usually caps / floors), and warningDismissed once reviewed.
+const warnOpen = u => !!(u && u.warning) && !u.warningDismissed;
+const warnStale = u => warnOpen(u) && u.warningLevel !== 'CHECK';
+function warnBadge(u) {
+  if (!u || !u.warning) return '';
+  if (u.warningDismissed) return `<span class="badge MATCH" title="${esc(u.warning)}">warning reviewed</span>`;
+  return u.warningLevel === 'CHECK' ? `<span class="badge CHECK" title="${esc(u.warning)}">check</span>` : `<span class="badge STALE" title="${esc(u.warning)}">possibly stale</span>`;
+}
+/** Warning box with the reason, its review and a "Review this warning…" button (type WARNING). */
+function warningBox(job, feed, rawKey, keyTxt, u, extra) {
+  const stale = u.warningLevel !== 'CHECK';
+  const cls = u.warningDismissed ? 'infobox' : stale ? 'warnbox' : 'checkbox';
+  const title = u.warningDismissed ? 'Warning reviewed.' : stale ? 'Possible stale data.' : 'Check:';
+  return `<div class="${cls} small warnline" ${!u.warningDismissed && stale ? 'role="alert"' : ''}><b>${title}</b> ${esc(u.warning)}
+    ${u.warningReview ? `<div>${annBadge(u.warningReview)} ${annText(u.warningReview)}</div>` : ''}
+    ${extra || ''}
+    <button type="button" class="btn small ghost" data-ann-warning="${esc(u.warningId)}" data-ann-feed="${esc(feed)}" data-ann-key="${esc(rawKey)}"
+      data-ann-label="${esc(feedName(job, feed) + ' ' + keyTxt)}" ${annDisabled(job)}>Review this warning…</button></div>`;
 }
 
 /** Who ran it, when, with what version, template and exactly which input files (size, modified, SHA-256). */
@@ -897,7 +1002,7 @@ async function showFeed(job, seq) {
         ${scoped ? `<a class="btn ghost" href="${esc(hashFrom({v: 'feed', f: fid}))}">All ${esc(feedName(job, fid).toLowerCase())}</a>` : ''}
         ${isRef ? `<a class="btn ghost" href="${esc(hashFrom({v: 'impact', f: fid}))}">Reference data impact</a>` : ''}
         ${!scoped ? `<button type="button" class="btn ghost" data-ann-feed-all="${esc(fid)}" ${annDisabled(job)}>Review whole dataset…</button>` : ''}
-        <a class="btn ghost" href="/api/jobs/${esc(job.id)}/export${qs(exportQ)}">Export to Excel</a>
+        <a class="btn ghost" data-export="/jobs/${esc(job.id)}/export${esc(qs(exportQ))}" href="/api/jobs/${esc(job.id)}/export${qs(exportQ)}">Export to Excel</a>
       </div></div>
     ${od ? `<div class="infobox"><b>Diffed on demand.</b> ${esc(feedName(job, fid))} is only compared for the rows you drill into (or that a root-cause analysis needs).
       ${scoped ? 'The rows below were diffed just now.' : `So far ${plural(feed.diffedCount || sum.diffedCount || 0, 'key')} have been diffed; the counts below cover only those.`}</div>` : ''}
@@ -911,7 +1016,7 @@ async function showFeed(job, seq) {
       ${card('Removed (only in A)', sum.onlyInA, 'onlyA', sum.onlyInA ? 'bad' : 'good')}
       ${card('Added (only in B)', sum.onlyInB, 'onlyB', sum.onlyInB ? 'bad' : 'good')}
       ${card('Unchanged', sum.matchedEqual, 'equal', 'good')}
-      <div class="card ${rv.unexplained ? 'warn' : 'good'}" title="Rows with differences whose review status is not expected or explained"><div class="v">${fmtInt(rv.unexplained || 0)}</div><div class="l">Unexplained of ${fmtInt(rv.rowsWithIssues || 0)}</div></div>
+      <button type="button" class="card ${rv.unexplained ? 'warn' : 'good'} ${v.tab === 'issues' && v.review === 'unexplained' ? 'on' : ''}" id="card-unexpl" data-tab="issues" data-review="unexplained" title="Rows with differences whose review status is not expected or explained. Click to list them."><div class="v">${fmtInt(rv.unexplained || 0)}</div><div class="l">Unexplained of ${fmtInt(rv.rowsWithIssues || 0)}</div></button>
       ${!scoped ? card(sum.allowDuplicateKeys ? 'Keys with several rows A / B' : 'Duplicate keys A / B', fmtInt(sum.duplicateKeysA) + ' / ' + fmtInt(sum.duplicateKeysB), 'dups',
         (sum.duplicateKeysA + sum.duplicateKeysB) && !sum.allowDuplicateKeys ? 'bad' : '') : ''}
     </div>
@@ -937,7 +1042,8 @@ async function showFeed(job, seq) {
       <div id="grid"><div class="loading">Loading rows…</div></div>
     </section>`;
   requestAnimationFrame(() => drawLineageEdges(job));
-  $$('[data-tab]').forEach(b => b.onclick = () => setView({tab: b.dataset.tab, page: 0, col: b.dataset.tab === v.tab ? v.col : '', q: b.dataset.tab === v.tab ? v.q : '', filter: ''}));
+  $$('[data-tab]').forEach(b => b.onclick = () => setView({tab: b.dataset.tab, page: 0, col: b.dataset.tab === v.tab ? v.col : '', q: b.dataset.tab === v.tab ? v.q : '', filter: '',
+    review: b.dataset.review != null ? b.dataset.review : b.dataset.tab === v.tab ? v.review : ''}));
   const fb = $('[data-ann-feed-all]');
   if (fb) fb.onclick = () => annotateDialog(job, {type: 'FEED', feed: fid, label: 'the whole ' + feedName(job, fid).toLowerCase() + ' dataset'}, () => { invalidateJob(job.id); route(); });
   const renderCols = all => {
@@ -950,7 +1056,7 @@ async function showFeed(job, seq) {
         <td><b>${esc(c.column)}</b></td><td class="small muted">${esc(String(c.type || (c.numeric ? 'NUMERIC' : 'TEXT')).toLowerCase())}</td>
         <td class="num ${c.mismatches ? 'worse' : ''}" title="${fmtN(c.matchPct, 2)}% of matched keys equal">${fmtInt(c.mismatches)}</td>
         ${noTot ? `<td class="num muted small" colspan="4" title="Rollup NONE: a total of this column means nothing (ratio / percentage)">no total</td>` : `
-        <td class="num">${fmtN(c.totalA, 2)}</td><td class="num">${fmtN(c.totalB, 2)}</td>
+        <td class="num">${fmtN(c.totalA, 2)}${exclNote(c, 'A') ? '<br>' + exclNote(c, 'A') : ''}</td><td class="num">${fmtN(c.totalB, 2)}${exclNote(c, 'B') ? '<br>' + exclNote(c, 'B') : ''}</td>
         <td class="num ${t}">${c.totalDiff != null && +c.totalDiff !== 0 ? arrow(c.totalDiff) + ' ' + fmtD(c.totalDiff) : ''}</td><td class="num ${t}">${+c.totalDiff ? fmtP(c.totalDiffPct) : ''}</td>`}
         ${anyPE ? `<td class="num ${pe ? 'worse' : ''}">${pe ? fmtInt(c.parseErrorsA || 0) + ' / ' + fmtInt(c.parseErrorsB || 0) : ''}</td>` : ''}</tr>`; }).join('')}
       </tbody></table>` : '<div class="empty">All compared columns match.</div>';
@@ -1036,6 +1142,7 @@ async function feedWhy(job, fid, sum, seq) {
     const exps = await Promise.all(CUR.g.map(g => api(`/jobs/${job.id}/explain` + qs({feed: l.to, key: g})).catch(() => null)));
     if (seq !== renderSeq) return;
     el.innerHTML = exps.filter(Boolean).map(x => subjectSummary(job, l.to, x, true)).join('') || '<div class="empty">Nothing to explain.</div>';
+    bindAnnButtons(el, job, () => { invalidateJob(job.id); route(); });
     return;
   }
   if (scoped && ownLinks) {
@@ -1062,7 +1169,7 @@ function subjectSummary(job, feed, x, withTitle) {
     ${withTitle ? `<h3><a href="${esc(hashFrom({v: 'row', f: feed, k: raw}))}">${esc(feedName(job, feed))} ${esc(key)}</a> <span class="badge ${x.status}">${esc(statusTxt(x.status))}</span> ${annBadge(x.annotation)}</h3>` : ''}
     ${(x.changes || []).length ? `<div class="small">${changeList(x.changes, 8)}</div>` : ''}
     ${chains.length ? `<div class="small muted" style="margin-top:6px">Caused by:</div>${chains.slice(0, 3).map(ch => `<div class="chain">${ch.steps.map((s, j) => (j ? linkArrow('uses') : '') + stepBox(job, s, j === ch.steps.length - 1 ? 'root' : '', {annotate: false})).join('')}</div>`).join('')}` : ''}
-    ${(x.usedBy || []).filter(u => u.warning).map(u => `<div class="warnbox" style="margin-top:8px"><b>Stale?</b> ${esc(u.warning)}</div>`).join('')}
+    ${(x.usedBy || []).filter(u => u.warning).map(u => warningBox(job, feed, raw, key, u)).join('')}
   </div>`;
 }
 
@@ -1094,10 +1201,13 @@ function renderFilters(job, sum, groupings) {
         ${sum.columns.filter(c => c.mismatches > 0).map(c => `<option ${c.column === v.col ? 'selected' : ''}>${esc(c.column)}</option>`).join('')}</select></label>` : ''}
       ${compare ? `<label class="f">Sort by<select id="f-sort"><option value="">key order</option>
         ${sum.columns.map(c => `<option value="${esc(c.column)}" ${c.column === v.sort ? 'selected' : ''}>${c.numeric ? 'biggest change in ' : ''}${esc(c.column)}</option>`).join('')}</select></label>` : ''}
+      ${v.tab !== 'equal' ? `<label class="f">Review status<select id="f-review">${[['', 'any'], ['unexplained', 'unexplained (not expected / explained)'], ['UNREVIEWED', 'not reviewed'],
+        ['EXPECTED', 'expected'], ['EXPLAINED', 'explained'], ['DEFECT', 'defect'], ['OPEN', 'open']].map(([k, l]) => `<option value="${k}" ${k === (v.review || '') ? 'selected' : ''}>${l}</option>`).join('')}</select></label>` : ''}
       <label class="small" style="align-self:center"><input type="checkbox" id="f-cols" ${v.cols === 'all' ? 'checked' : ''}> show unchanged columns</label>
       ${sizeSel}`;
     if ($('#f-col')) $('#f-col').onchange = e => setView({col: e.target.value, page: 0});
     if ($('#f-sort')) $('#f-sort').onchange = e => setView({sort: e.target.value, page: 0});
+    if ($('#f-review')) $('#f-review').onchange = e => setView({review: e.target.value, page: 0});
     if ($('#f-cols')) $('#f-cols').onchange = e => setView({cols: e.target.checked ? 'all' : ''}, true);
   }
   const s = $('#f-search');
@@ -1110,7 +1220,7 @@ async function loadGrid(job) {
   const v = CUR.view, g = $('#grid');
   if (!g) return;
   const seq = renderSeq;
-  const base = {...FV.scope, page: v.page, size: v.size, search: v.q || null};
+  const base = {...FV.scope, page: v.page, size: v.size, search: v.q || null, review: v.review || null};
   let q;
   if (v.tab.startsWith('groups:')) q = {feed: CUR.f, tab: 'groups', grouping: v.tab.slice(7), filter: v.filter === 'all' ? 'all' : 'diffs', sort: v.sort || null, page: v.page, size: v.size, search: v.q || null};
   else if (v.tab === 'changed') q = {...base, tab: 'compare', filter: 'diffs', column: v.col || null, sort: v.sort || null};
@@ -1174,7 +1284,7 @@ async function allKeysOfView(job) {
   const tab = v.tab === 'changed' ? 'compare' : v.tab;
   const keys = [];
   for (let page = 0; page < 10; page++) {
-    const d = await postJson(`/jobs/${job.id}/rows`, {...FV.scope, tab, filter: v.tab === 'changed' ? 'diffs' : null, column: v.col || null, search: v.q || null, page, size: 1000});
+    const d = await postJson(`/jobs/${job.id}/rows`, {...FV.scope, tab, filter: v.tab === 'changed' ? 'diffs' : null, column: v.col || null, search: v.q || null, review: v.review || null, page, size: 1000});
     d.rows.forEach(r => keys.push(r.rawKey));
     if (keys.length >= d.total || !d.rows.length) break;
   }
@@ -1221,7 +1331,7 @@ function toSet(v) {
   if (v == null) return [];
   return v.startsWith('{') && v.endsWith('}') ? v.slice(1, -1).split('; ') : [v];
 }
-const statusTxt = s => ({DIFF: 'changed', MATCH: 'same', EQUAL: 'same', ONLY_A: 'removed', ONLY_B: 'added'}[s] || s);
+const statusTxt = s => ({DIFF: 'changed', MATCH: 'same', EQUAL: 'same', ONLY_A: 'removed', ONLY_B: 'added', DUPLICATE: 'duplicate key'}[s] || s);
 
 /** Value of a compare column in a one-sided row (row values follow that side's headers). */
 function sideValue(d, r, name) {
@@ -1253,7 +1363,7 @@ function gridTable(job, d) {
       <th>Status</th><th>Review</th><th>Linked data</th>
       ${idx.map(i => { const c = d.columns[i]; return `<th class="${c.numeric ? 'num sortable' : 'sortable'} ${v.sort === c.name ? 'sorted' : ''}" data-sort="${esc(c.name)}" tabindex="0" title="${esc(c.rule)}. Click to sort${c.numeric ? ' by biggest change' : ''}." aria-sort="${v.sort === c.name ? 'descending' : 'none'}">${esc(c.name)}${v.sort === c.name ? ' ▾' : ''}</th>`; }).join('')}</tr></thead><tbody>
     ${d.rows.map(r => {
-      const dup = FV.dupKeys && FV.dupKeys.size && FV.dupKeys.has(normKey(r.key));
+      const dup = r.status !== 'DUPLICATE' && (r.duplicate || (FV.dupKeys && FV.dupKeys.size && FV.dupKeys.has(normKey(r.key))));
       const href = hashFrom({v: 'row', f: CUR.f, k: r.rawKey});
       return `<tr class="clickable ${r.side ? 'onesided' : ''}" tabindex="0" data-row="${esc(href)}">
       ${selectable ? `<td class="selc"><input type="checkbox" data-selk="${esc(r.rawKey)}" aria-label="Select ${esc(dispKey(r.key))}"></td>` : ''}
@@ -1322,13 +1432,23 @@ async function showRow(job, seq) {
   if (status === 'ONLY_A') headline = `This ${esc(fname.toLowerCase())} row is in the baseline but missing from the test run.`;
   else if (status === 'ONLY_B') headline = `This ${esc(fname.toLowerCase())} row is new in the test run.`;
   else if (status === 'MATCH') headline = `This row is the same in both runs.`;
-  else if (rootCauses.length) {
+  else if (exp.cause && exp.cause.kind === 'MIXED') {
+    const rc = exp.cause.rootChanges || [];
+    headline = `${plural(changes.length, 'field')} changed for two reasons: reference data (${rc.map(x => `<b>${esc(rootChangeTxt(job, x))}</b>`).join(' and ')})
+      <b>and</b> its own inputs (${esc((exp.cause.ownInputColumns || []).join(', '))}). The change is not split between them.
+      To explain it, review the root cause${rc.length > 1 ? 's' : ''} and the own change, or review this row.`;
+  } else if (rootCauses.length) {
     const roots = [...new Map(rootCauses.map(ch => { const s = ch.steps[ch.steps.length - 1]; return [s.feed + SEP + s.rawKey, s]; })).values()];
     headline = `${plural(changes.length, 'field')} changed. Traced to ${roots.map(s => `<b>${esc(feedName(job, s.feed))} ${esc(s.key)}</b> (${esc((s.changes || []).map(c => c.column).join(', ') || statusTxt(s.status))})`).join(' and ')}.`;
   } else if (chainLinks.some(le => le.drivers && le.drivers.length)) {
     headline = `${plural(changes.length, 'field')} changed. See below how the linked ${chainLinks.map(le => esc(feedName(job, le.feed).toLowerCase())).join(', ')} explain it.`;
-  } else if (changes.length) headline = `${plural(changes.length, 'field')} changed, and none of the reference data it uses changed: the change comes from this row's own inputs or calculation.`;
-  const isDup = FV && FV.dupKeys && FV.dupKeys.has(normKey(keyVals));
+  } else if (changes.length && (exp.unaffectedBy || []).length) {
+    headline = `${plural(changes.length, 'field')} changed because of this row's own inputs${exp.cause && exp.cause.ownInputColumns ? ` (<b>${esc(exp.cause.ownInputColumns.join(', '))}</b>)` : ''}.
+      Linked reference data changed too, but the columns that depend on it did not move, so it is <b>not</b> the cause:
+      ${exp.unaffectedBy.map(u => `<a href="${esc(hashFrom({v: 'row', f: u.feed, k: u.rawKey}))}">${esc(feedName(job, u.feed))} ${esc(dispKey(u.key))}</a>
+        (${esc(rootChangeTxt(job, u).replace(/^[^:]*: ?/, ''))}; dependent column${(u.dependentColumns || []).length === 1 ? '' : 's'} ${esc((u.dependentColumns || []).join(', ') || 'unknown')} unchanged)`).join('; ')}.`;
+  } else if (changes.length) headline = `${plural(changes.length, 'field')} changed, and none of the reference data it uses changed: the change comes from this row's own inputs or calculation${exp.cause && exp.cause.ownInputColumns && exp.cause.ownInputColumns.length ? ` (<b>${esc(exp.cause.ownInputColumns.join(', '))}</b>)` : ''}.`;
+  const isDup = (r && r.duplicate) || (FV && FV.dupKeys && FV.dupKeys.has(normKey(keyVals)));
 
   app.innerHTML = `
     ${crumbs(job)}
@@ -1340,8 +1460,8 @@ async function showRow(job, seq) {
         <a class="btn ghost" href="${esc(hashFrom({v: 'feed', f: fid, view: {tab: status === 'ONLY_A' ? 'onlyA' : status === 'ONLY_B' ? 'onlyB' : status === 'MATCH' ? 'equal' : 'changed', q: keyVals[0]}}))}">Show in ${esc(fname.toLowerCase())} grid</a></div></div>
     ${!r && !exp.status ? `<div class="warnbox">This key is not among the stored rows of ${esc(fname.toLowerCase())}${(feedOf(job, fid) || {}).status === 'ON_DEMAND' ? '' : ' (it may be equal in both runs and not kept, or not exist)'}. You can still look up the source rows.</div>` : ''}
     ${ann ? `<div class="annline">${annBadge(ann)} ${annText(ann)} <button type="button" class="btn link small" id="annhist">History</button></div>` : ''}
-    ${warnings.map(u => `<div class="warnbox" role="alert"><b>Possible stale data.</b> ${esc(u.warning)}
-      <a href="${esc(hashFrom({v: 'feed', f: u.feed, l: u.link, d: u.direction, g: u.groups, view: {tab: 'all'}}))}">See the ${fmtInt(u.rowsA)} ${esc(feedName(job, u.feed).toLowerCase())} rows</a></div>`).join('')}
+    ${warnings.map(u => warningBox(job, fid, key, dispKey(keyVals), u,
+      `<a href="${esc(hashFrom({v: 'feed', f: u.feed, l: u.link, d: u.direction, g: u.groups, view: {tab: 'all'}}))}">See the ${fmtInt(u.rowsA)} ${esc(feedName(job, u.feed).toLowerCase())} rows</a>`)).join('')}
     ${headline ? `<div class="infobox">${headline}</div>` : ''}
     <section class="panel hide" id="srcpanel" aria-labelledby="h-src"><div class="panel-h"><h2 id="h-src">Source rows</h2>
       <span class="small muted">Every column as read from the input files, including columns that are not compared.</span></div><div id="src"></div></section>
@@ -1355,7 +1475,7 @@ async function showRow(job, seq) {
         ${usedBy.length ? `<h3 style="margin-top:14px">Used by</h3>${usedBy.map(u => `<div class="small" style="margin-bottom:6px">
           <a href="${esc(hashFrom({v: 'feed', f: u.feed, l: u.link, d: u.direction, g: u.groups, view: {tab: u.issues ? '' : 'all'}}))}">${plural(Math.max(u.rowsA || 0, u.rowsB || 0), feedName(job, u.feed).toLowerCase() + ' row')}</a>
           (${esc(u.label || '')}), <span class="${u.changedReferencing ? 'worse' : ''}">${fmtInt(u.changedReferencing)} changed</span>
-          ${u.warning ? '<span class="badge STALE">possibly stale</span>' : ''}
+          ${warnBadge(u)}
           <div>${(u.samples || []).slice(0, 12).map(s => `<a class="chip" href="${esc(hashFrom({v: 'row', f: u.feed, k: s.key.join(SEP)}))}" title="${esc(s.status)}">${esc(dispKey(s.key))}${s.status !== 'EQUAL' ? ' •' : ''}</a>`).join('')}</div></div>`).join('')}` : ''}
       </section>
     </div>
@@ -1477,7 +1597,9 @@ async function showImpact(job, seq) {
   const rows = await api(`/jobs/${job.id}/impact` + qs({feed: fid, limit: 1000}));
   if (seq !== renderSeq) return;
   const users = [...new Set(job.links.filter(l => l.to === fid).map(l => feedName(job, l.from).toLowerCase()))];
-  const isStale = r => (r.usedBy || []).some(u => u.warning);
+  const isStale = r => (r.usedBy || []).some(warnStale);
+  const isCheck = r => !isStale(r) && (r.usedBy || []).some(warnOpen);
+  const isDismissed = r => (r.usedBy || []).some(u => u.warning && u.warningDismissed) && !(r.usedBy || []).some(warnOpen);
   const nStale = rows.filter(isStale).length;
   const totalRefs = rows.reduce((a, r) => a + (+r.referencingRows || 0), 0);
   const totalChanged = rows.reduce((a, r) => a + (+r.referencingChanged || 0), 0);
@@ -1491,19 +1613,20 @@ async function showImpact(job, seq) {
       <div class="card ${rows.length ? 'bad' : 'good'}"><div class="v">${fmtInt(rows.length)}</div><div class="l">${esc(fname)} rows changed, removed or added</div></div>
       <div class="card"><div class="v">${fmtInt(totalRefs)}</div><div class="l">Rows that use them</div></div>
       <div class="card"><div class="v">${fmtInt(totalChanged)}</div><div class="l">of which changed in the test run</div></div>
-      <div class="card ${nStale ? 'bad' : 'good'}"><div class="v">${fmtInt(nStale)}</div><div class="l">Possibly stale: users did not change</div></div>
+      <div class="card ${nStale ? 'bad' : 'good'}"><div class="v">${fmtInt(nStale)}</div><div class="l">Possibly stale: own change, users did not change</div></div>
+      ${rows.some(isCheck) ? `<div class="card"><div class="v">${fmtInt(rows.filter(isCheck).length)}</div><div class="l">To check: changed via upstream data, users did not move</div></div>` : ''}
     </div>
     ${nStale ? `<div class="warnbox"><b>${plural(nStale, fname.toLowerCase() + ' row')} changed but nothing that uses ${nStale === 1 ? 'it' : 'them'} changed.</b>
       If the change should affect exposures or RWA, the dependent rows were probably not recalculated in the test run.</div>` : ''}
     <section class="panel">
       <div class="filters">
-        <label class="f">Show<select id="i-f"><option value="">All changed rows</option><option value="stale">Possibly stale only</option><option value="used">Used by changed rows</option></select></label>
+        <label class="f">Show<select id="i-f"><option value="">All changed rows</option><option value="stale">Possibly stale only</option><option value="check">Lower-priority checks</option><option value="used">Used by changed rows</option></select></label>
         <label class="f">Search<input type="text" id="i-q" placeholder="key or column"></label>
       </div>
       <div id="itable"></div>
     </section>`;
   const render = () => {
-    const list = rows.filter(r => (!filter || (filter === 'stale' ? isStale(r) : +r.referencingChanged > 0))
+    const list = rows.filter(r => (!filter || (filter === 'stale' ? isStale(r) : filter === 'check' ? isCheck(r) : +r.referencingChanged > 0))
       && (!search || JSON.stringify([r.key, (r.changes || []).map(c => c.column)]).toLowerCase().includes(search)));
     $('#itable').innerHTML = list.length ? `<div class="tablewrap"><table><thead><tr><th>${esc(fname)}</th><th>Status</th><th>What changed</th>
       <th class="num">Used by</th><th class="num">Of which changed</th><th>Check</th><th></th></tr></thead><tbody>
@@ -1517,10 +1640,12 @@ async function showImpact(job, seq) {
           <td class="wrap small" style="min-width:260px">${r.status === 'DIFF' ? changeList(r.changes, 4) : ''}</td>
           <td class="num">${(r.usedBy || []).map(u => `${fmtInt(u.rowsA)} <span class="muted small">${esc(feedName(job, u.feed).toLowerCase())}</span>`).join('<br>')}</td>
           <td class="num ${r.referencingChanged ? '' : 'muted'}">${fmtInt(r.referencingChanged)}</td>
-          <td>${st ? '<span class="badge STALE">possibly stale</span>' : +r.referencingRows === 0 ? '<span class="muted small">not used</span>' : '<span class="badge MATCH">users changed</span>'}</td>
-          <td class="nowrap">${usersNode ? `<a class="btn small ghost" href="${esc(hashFrom(usersNode))}">Rows using it</a>` : ''}</td></tr>`;
+          <td>${st ? '<span class="badge STALE">possibly stale</span>' : isCheck(r) ? '<span class="badge CHECK" title="Changed only because of upstream reference data; users did not move (caps / floors?)">check</span>' : isDismissed(r) ? '<span class="badge MATCH">warning reviewed</span>' : +r.referencingRows === 0 ? '<span class="muted small">not used</span>' : '<span class="badge MATCH">users changed</span>'}</td>
+          <td class="nowrap">${usersNode ? `<a class="btn small ghost" href="${esc(hashFrom(usersNode))}">Rows using it</a>` : ''}
+            ${(r.usedBy || []).filter(warnOpen).slice(0, 1).map(u => `<button type="button" class="btn small ghost" data-ann-warning="${esc(u.warningId)}" data-ann-feed="${esc(fid)}" data-ann-key="${esc(r.rawKey)}" data-ann-label="${esc(fname + ' ' + dispKey(r.key))}" ${annDisabled(job)}>Review warning…</button>`).join('')}</td></tr>`;
       }).join('')}</tbody></table></div>` : '<div class="empty">Nothing to show.</div>';
     $$('#itable tr[data-row]').forEach(tr => tr.onclick = e => { if (!e.target.closest('a,button')) location.hash = tr.dataset.row; });
+    bindAnnButtons($('#itable'), job, () => { invalidateJob(job.id); route(); });
   };
   $('#i-f').onchange = e => { filter = e.target.value; render(); };
   let t; $('#i-q').oninput = e => { clearTimeout(t); t = setTimeout(() => { search = e.target.value.toLowerCase(); render(); }, 200); };

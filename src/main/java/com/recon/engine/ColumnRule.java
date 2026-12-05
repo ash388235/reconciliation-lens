@@ -97,6 +97,8 @@ public class ColumnRule {
     public Rollup effectiveRollup(String column) {
         if (type != Type.NUMERIC) return Rollup.NONE;
         if (rollup != null) return rollup;
+        // an averaged / min / max value per key has no meaningful total over rows
+        if (aggregate == Aggregate.AVG || aggregate == Aggregate.MIN || aggregate == Aggregate.MAX) return Rollup.NONE;
         return isRatioName(column) ? Rollup.NONE : Rollup.SUM;
     }
 
