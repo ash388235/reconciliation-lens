@@ -5,8 +5,11 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 
-/** Simple binary row files used for hash partitions: [int nFields]([int len][utf8 bytes])* per row. */
-final class PartitionFiles {
+/**
+ * Simple binary row files used for hash partitions: [int nFields]([int len][utf8 bytes])* per row.
+ * Rows are the raw input rows (all columns, header order), so a kept partition doubles as a source-row index.
+ */
+public final class PartitionFiles {
     private PartitionFiles() {}
 
     static final class Writer implements Closeable {
@@ -39,14 +42,20 @@ final class PartitionFiles {
         }
     }
 
-    static final class Reader implements Closeable {
+    /** Reads a partition file (or any stream in the same format, e.g. a gzip'd copy). */
+    public static final class Reader implements Closeable {
         private final DataInputStream in;
 
-        Reader(Path file) throws IOException {
-            in = new DataInputStream(new BufferedInputStream(Files.newInputStream(file), 1 << 16));
+        public Reader(Path file) throws IOException {
+            this(Files.newInputStream(file));
         }
 
-        String[] next() throws IOException {
+        public Reader(InputStream raw) {
+            in = new DataInputStream(new BufferedInputStream(raw, 1 << 16));
+        }
+
+        /** Next row, or null at end. */
+        public String[] next() throws IOException {
             int n;
             try { n = in.readInt(); } catch (EOFException e) { return null; }
             String[] row = new String[n];

@@ -4,12 +4,13 @@ import com.fasterxml.jackson.annotation.JsonIgnore;
 import com.recon.engine.DiffResult;
 
 import java.time.Instant;
-import java.util.ArrayList;
-import java.util.LinkedHashMap;
-import java.util.List;
-import java.util.Map;
+import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 
+/**
+ * One reconciliation. Its results live in memory while it is used; finished jobs are persisted to the result store
+ * and can be reloaded on any server (results per feed are loaded lazily on first access).
+ */
 public class ReconJob {
     public enum Status { QUEUED, RUNNING, DONE, FAILED }
 
@@ -21,11 +22,67 @@ public class ReconJob {
     public volatile String message = "Queued";
     public volatile String error;
     public final List<String> log = new ArrayList<>();
-    /** Diff result per feed id, in setup order. */
-    public final Map<String, DiffResult> results = new LinkedHashMap<>();
+    /** Diff result per feed id, in setup order. Loaded lazily for jobs restored from the result store. */
+    public final Map<String, DiffResult> results = Collections.synchronizedMap(new LinkedHashMap<>());
+    /** Per feed: inputs used, status, source index and on-demand coverage. Persisted in job.json. */
+    public final Map<String, FeedState> feeds = new ConcurrentHashMap<>();
 
     @JsonIgnore
     private final transient Map<String, ResultIndex> indexes = new ConcurrentHashMap<>();
+    /** Loads a stored result (set for persisted jobs). */
+    @JsonIgnore
+    transient ResultLoader loader;
+    /** Runs on-demand diffs (set by JobService). */
+    @JsonIgnore
+    transient OnDemand onDemand;
+    /** recon.source-cache=memory: feed + side -> raw key -> source rows. */
+    @JsonIgnore
+    final transient Map<String, Map<String, List<String[]>>> sourceCache = new ConcurrentHashMap<>();
+
+    public interface ResultLoader { DiffResult load(ReconJob job, String feedId); }
+
+    public interface OnDemand { boolean ensure(ReconJob job, String feedId, List<String> columns, Collection<String> values); }
+
+    /** Where an input was read from, and its fingerprint at run time. */
+    public static class SourceInfo {
+        public String ref;
+        public String location;
+        public String fileName;
+        public long bytes;
+        public long modified;
+    }
+
+    /** Values of some columns that an on-demand feed has been diffed for. */
+    public static class Coverage {
+        public List<String> columns = new ArrayList<>();
+        public Set<String> values = new LinkedHashSet<>();
+
+        public Coverage() {}
+
+        public Coverage(List<String> columns) { this.columns = new ArrayList<>(columns); }
+    }
+
+    public static class FeedState {
+        /** MATCH / DIFF once diffed (ON_DEMAND for an on-demand feed not drilled into yet). */
+        public String status;
+        public boolean onDemand;
+        public SourceInfo baseline, testrun;
+        /** Engine partitions; the source index has this many partition files per side. */
+        public int partitions;
+        /** Key-hash partitions of the raw inputs are kept in the store (src/&lt;feed&gt;/{a,b}-&lt;p&gt;.bin.gz). */
+        public boolean sourceIndex;
+        /** A result file is stored for this feed. */
+        public boolean stored;
+        /** On-demand feeds: what has been diffed so far. */
+        public List<Coverage> coverage = new ArrayList<>();
+
+        public Coverage coverage(List<String> columns) {
+            for (Coverage c : coverage) if (c.columns.equals(columns)) return c;
+            return null;
+        }
+
+        public int coveredValues() { return coverage.stream().mapToInt(c -> c.values.size()).sum(); }
+    }
 
     public ReconJob() {}
 
@@ -41,11 +98,90 @@ public class ReconJob {
 
     public synchronized List<String> logCopy() { return new ArrayList<>(log); }
 
-    public DiffResult result(String feedId) { return results.get(feedId); }
+    public FeedState feedState(String feedId) { return feeds.computeIfAbsent(feedId, k -> new FeedState()); }
+
+    public DiffResult result(String feedId) {
+        DiffResult r = results.get(feedId);
+        if (r != null || loader == null) return r;
+        FeedState fs = feeds.get(feedId);
+        if (fs == null || !fs.stored) return null;
+        synchronized (this) {
+            r = results.get(feedId);
+            if (r == null) {
+                r = loader.load(this, feedId);
+                if (r != null) results.put(feedId, r);
+            }
+        }
+        return r;
+    }
+
+    /** Replace a feed's result (on-demand diffs grow it); drops the cached index. */
+    public synchronized void setResult(String feedId, DiffResult r) {
+        results.put(feedId, r);
+        indexes.remove(feedId);
+    }
+
+    /** Drop loaded results, indexes and cached source rows (they reload from the result store on next use). */
+    public synchronized void unload() {
+        if (loader == null) return;
+        if (feeds.values().stream().anyMatch(f -> !f.stored)) return;
+        results.clear();
+        indexes.clear();
+        sourceCache.clear();
+    }
+
+    /** Status of a feed without loading its result. */
+    public String feedStatus(String feedId) {
+        DiffResult r = results.get(feedId);
+        FeedState fs = feeds.get(feedId);
+        if (fs != null && fs.onDemand && fs.coverage.stream().allMatch(c -> c.values.isEmpty())) return "ON_DEMAND";
+        if (r != null) return r.status();
+        return fs == null ? null : fs.status;
+    }
 
     public ResultIndex index(String feedId) {
-        DiffResult r = results.get(feedId);
+        DiffResult r = result(feedId);
         if (r == null) return null;
         return indexes.computeIfAbsent(feedId, k -> new ResultIndex(r));
+    }
+
+    public boolean isOnDemand(String feedId) {
+        FeedState fs = feeds.get(feedId);
+        return fs != null && fs.onDemand;
+    }
+
+    /** True if an on-demand feed has already been diffed for all of these values (always true for normal feeds). */
+    public boolean covered(String feedId, List<String> columns, Collection<String> values) {
+        if (!isOnDemand(feedId)) return true;
+        Coverage c = feeds.get(feedId).coverage(columns);
+        if (c == null) return values.isEmpty();
+        synchronized (c) { return c.values.containsAll(values); }
+    }
+
+    /**
+     * Make sure an on-demand feed has been diffed for rows whose {@code columns} have one of {@code values}
+     * (runs a filtered diff if needed). Returns true if a diff ran. No-op for feeds diffed up front.
+     */
+    public boolean ensure(String feedId, List<String> columns, Collection<String> values) {
+        if (!isOnDemand(feedId) || onDemand == null || values == null || values.isEmpty()) return false;
+        if (covered(feedId, columns, values)) return false;
+        return onDemand.ensure(this, feedId, columns, values);
+    }
+
+    /** JSON fragment for responses about an on-demand feed (null for feeds diffed up front). */
+    public Map<String, Object> onDemandInfo(String feedId) {
+        if (!isOnDemand(feedId)) return null;
+        FeedState fs = feeds.get(feedId);
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("onDemand", true);
+        List<Map<String, Object>> dv = new ArrayList<>();
+        for (Coverage c : fs.coverage) {
+            List<String> vals;
+            synchronized (c) { vals = c.values.stream().map(ResultViews::display).toList(); }
+            dv.add(Map.of("columns", c.columns, "values", vals));
+        }
+        m.put("diffedValues", dv);
+        m.put("diffedCount", fs.coveredValues());
+        return m;
     }
 }

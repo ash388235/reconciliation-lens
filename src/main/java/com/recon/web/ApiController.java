@@ -21,12 +21,17 @@ public class ApiController {
     private final FeedStore feeds;
     private final JobService jobs;
     private final DemoData demo;
+    private final SourceResolver sources;
+    private final SourceLookup lookup;
 
-    public ApiController(UploadStore uploads, FeedStore feeds, JobService jobs, DemoData demo) {
+    public ApiController(UploadStore uploads, FeedStore feeds, JobService jobs, DemoData demo,
+                         SourceResolver sources, SourceLookup lookup) {
         this.uploads = uploads;
         this.feeds = feeds;
         this.jobs = jobs;
         this.demo = demo;
+        this.sources = sources;
+        this.lookup = lookup;
     }
 
     // ------------------------------------------------------------------ files
@@ -38,10 +43,19 @@ public class ApiController {
         return uploads.preview(u.id(), delimiter, sheet, 20);
     }
 
-    /** Register a file that already sits on the server (recon.input-root), for feeds too big to upload. */
+    /**
+     * Register a file that already sits on the server or a NAS (under recon.input-root), or an S3 object
+     * ("s3://bucket/key"), for feeds too big to upload.
+     */
     @PostMapping("/uploads/server-file")
     public UploadStore.Preview serverFile(@RequestBody Map<String, String> body) throws IOException {
-        UploadStore.Upload u = uploads.register(body.get("path"));
+        String path = body.get("path");
+        if (path == null || path.isBlank()) throw new IllegalArgumentException("path is required");
+        UploadStore.Upload u;
+        if (SourceResolver.isS3(path)) {
+            SourceResolver.Source src = sources.resolve(path);
+            u = uploads.register(src.path(), src.fileName(), src.location());
+        } else u = uploads.register(path);
         return uploads.preview(u.id(), body.get("delimiter"), body.get("sheet"), 20);
     }
 
@@ -82,6 +96,26 @@ public class ApiController {
         return jobInfo(jobs.get(id), true);
     }
 
+    /** Delete a finished reconciliation from memory and from the result store. */
+    @DeleteMapping("/jobs/{id}")
+    public Map<String, Object> deleteJob(@PathVariable String id) throws IOException {
+        jobs.get(id);
+        jobs.delete(id);
+        return Map.of("deleted", id);
+    }
+
+    /**
+     * The full original row(s) of a key (all columns, including ignored ones), read back from the source data.
+     * key = raw key (values joined by \u001F, as rawKey in row responses); side = A (baseline) or B (test run).
+     */
+    @GetMapping("/jobs/{id}/source")
+    public Map<String, Object> source(@PathVariable String id, @RequestParam String feed, @RequestParam String key,
+                                      @RequestParam(defaultValue = "A") String side) throws IOException {
+        ReconJob job = jobs.done(id);
+        if (!side.equalsIgnoreCase("A") && !side.equalsIgnoreCase("B")) throw new IllegalArgumentException("side must be A or B");
+        return lookup.lookup(job, feed, key, side);
+    }
+
     private Map<String, Object> jobInfo(ReconJob j, boolean full) {
         Map<String, Object> m = new LinkedHashMap<>();
         m.put("id", j.id);
@@ -97,10 +131,14 @@ public class ApiController {
             fm.put("id", f.id);
             fm.put("name", f.config.name);
             fm.put("keyColumns", f.config.keyColumns);
-            DiffResult r = j.result(f.id);
-            if (r != null) {
-                fm.put("status", r.status());
-                if (full && j.status == ReconJob.Status.DONE) fm.put("summary", ResultViews.summary(j.index(f.id), ResultViews.Scope.ALL));
+            String st = j.feedStatus(f.id);
+            if (st != null) fm.put("status", st);
+            Map<String, Object> od = j.onDemandInfo(f.id);
+            if (od != null) fm.putAll(od);
+            if (full && j.status == ReconJob.Status.DONE && j.result(f.id) != null) {
+                Map<String, Object> sm = ResultViews.summary(j.index(f.id), ResultViews.Scope.ALL);
+                if (od != null) sm.putAll(od);
+                fm.put("summary", sm);
             }
             feeds.add(fm);
         }
@@ -120,9 +158,10 @@ public class ApiController {
         if (l == null) throw new NoSuchElementException("No link " + link);
         boolean up = "up".equals(dir);
         if (!feed.equals(up ? l.from : l.to)) throw new IllegalArgumentException("Link " + link + " does not lead to feed " + feed);
-        DiffResult r = job.result(feed);
         List<String> cols = up ? l.fromColumns : l.toColumns;
         Set<String> g = new LinkedHashSet<>(groups);
+        job.ensure(feed, cols, g);          // on-demand feed: diff just these linked rows (no-op otherwise)
+        DiffResult r = job.result(feed);
         if (r.keyColumns.equals(cols)) return new ResultViews.Scope(-1, g, true);
         int gi = r.groupingIndex(up ? ReconSetup.fromGrouping(l) : ReconSetup.toGrouping(l));
         return new ResultViews.Scope(gi, g, false);
@@ -134,13 +173,23 @@ public class ApiController {
         return feed;
     }
 
+    /** Adds onDemand / diffedValues to a response about an on-demand feed. */
+    private static Map<String, Object> withOnDemand(ReconJob job, String feed, Map<String, Object> m) {
+        Map<String, Object> od = job.onDemandInfo(feed);
+        if (od == null) return m;
+        Map<String, Object> out = new LinkedHashMap<>(m);
+        out.putAll(od);
+        return out;
+    }
+
     @GetMapping("/jobs/{id}/summary")
     public Map<String, Object> summary(@PathVariable String id, @RequestParam(required = false) String feed,
                                        @RequestParam(required = false) String link, @RequestParam(defaultValue = "down") String dir,
                                        @RequestParam(required = false) List<String> group) {
         ReconJob job = jobs.done(id);
         String f = feedOrFirst(job, feed);
-        return ResultViews.summary(job.index(f), scope(job, f, link, dir, group));
+        ResultViews.Scope sc = scope(job, f, link, dir, group);
+        return withOnDemand(job, f, ResultViews.summary(job.index(f), sc));
     }
 
     /**
@@ -163,16 +212,17 @@ public class ApiController {
                                     @RequestParam(defaultValue = "50") int size) {
         ReconJob job = jobs.done(id);
         String f = feedOrFirst(job, feed);
+        ResultViews.Scope sc = scope(job, f, link, dir, group);
         DiffResult r = job.result(f);
         var q = new ResultViews.Query(filter, column, search, sort, page, Math.min(Math.max(size, 1), 1000));
-        if ("dups".equals(tab)) return Map.of("rows", r.duplicates, "total", r.duplicates.size(), "truncated", r.duplicatesTruncated);
+        if ("dups".equals(tab)) return withOnDemand(job, f, Map.of("rows", r.duplicates, "total", r.duplicates.size(), "truncated", r.duplicatesTruncated));
         if ("groups".equals(tab)) {
             int gi = grouping == null ? (r.groupingNames.isEmpty() ? -1 : 0) : r.groupingIndex(grouping);
             if (gi < 0) throw new IllegalArgumentException("Feed " + f + " has no grouping " + grouping);
-            return ResultViews.groupsPage(r, gi, q);
+            return withOnDemand(job, f, ResultViews.groupsPage(r, gi, q));
         }
         ReconGraph graph = new ReconGraph(job);
-        return ResultViews.page(job.index(f), scope(job, f, link, dir, group), tab, q, e -> graph.rowLinks(f, e));
+        return withOnDemand(job, f, ResultViews.page(job.index(f), sc, tab, q, e -> graph.rowLinks(f, e)));
     }
 
     /** Root-cause attribution for one row (key = raw key) or for a whole feed (no key). */

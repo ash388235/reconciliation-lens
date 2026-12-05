@@ -24,9 +24,17 @@ public class ReconSetup {
         /** Short id used in links and URLs, e.g. "portfolio". Defaults to the feed config name. */
         public String id;
         public FeedConfig config;
-        /** Upload ids (or registered server files) of the two inputs. */
+        /**
+         * Source references of the two inputs: an upload id, a server / NAS path under recon.input-root
+         * ("file:/nas/x.csv" or "/nas/x.csv"), or an S3 object ("s3://bucket/key.csv").
+         */
         public String baseline;
         public String testrun;
+        /**
+         * Not diffed when the job runs; diffed only for the rows somebody drills into (rows linked to the
+         * requested values), and the partial result grows as more is requested. For big linked / reference feeds.
+         */
+        public boolean onDemand;
     }
 
     public static class Link {

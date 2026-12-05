@@ -20,6 +20,11 @@ public class ErrorHandler {
         return ResponseEntity.status(HttpStatus.NOT_FOUND).body(Map.of("error", String.valueOf(e.getMessage())));
     }
 
+    @ExceptionHandler(java.io.UncheckedIOException.class)
+    public ResponseEntity<Map<String, String>> unchecked(java.io.UncheckedIOException e) {
+        return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body(Map.of("error", String.valueOf(e.getMessage())));
+    }
+
     @ExceptionHandler(java.io.IOException.class)
     public ResponseEntity<Map<String, String>> io(java.io.IOException e) {
         return ResponseEntity.badRequest().body(Map.of("error", "Could not read file: " + e.getMessage()));

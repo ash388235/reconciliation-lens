@@ -54,10 +54,35 @@ public class DiffEngine {
                 lay = layout(cfg, res, ra.headers(), rb.headers());
                 long bytes = Files.size(req.baseline) + Files.size(req.testrun);
                 partitions = (int) Math.max(1, Math.min(4096, (bytes + st.partitionTargetBytes - 1) / st.partitionTargetBytes));
+                RowFilter fA = null, fB = null;
+                if (req.filters != null) {
+                    if (req.filters.stream().allMatch(f -> f.values == null || f.values.isEmpty())) {
+                        progress.accept("Nothing requested yet: headers only");
+                        res.partitions = 0;
+                        res.threads = 0;
+                        res.elapsedMs = System.currentTimeMillis() - t0;
+                        return res;
+                    }
+                    boolean keysOnly = req.filters.stream().allMatch(f -> f.columns.equals(cfg.keyColumns));
+                    if (keysOnly) {
+                        fA = new RowFilter(req.filters, ra.headers(), "baseline", null);
+                        fB = new RowFilter(req.filters, rb.headers(), "test run", null);
+                    } else {
+                        // pass 1: keys of rows matching on either side, so a row that moved (e.g. to another
+                        // portfolio) is still compared with its counterpart
+                        progress.accept("Filtered diff: finding matching keys");
+                        Set<String> keys = new HashSet<>();
+                        collectKeys(req.baseline, req.baselineName, cfg, new RowFilter(req.filters, ra.headers(), "baseline", null), lay.keyA, keys);
+                        collectKeys(req.testrun, req.testrunName, cfg, new RowFilter(req.filters, rb.headers(), "test run", null), lay.keyB, keys);
+                        fA = new RowFilter(null, null, null, keys);
+                        fB = fA;
+                        progress.accept("Filtered diff: " + keys.size() + " key(s) match");
+                    }
+                }
                 progress.accept("Partitioning baseline into " + partitions + " partition(s)");
-                res.rowsA = partition(ra, partDir, "a", partitions, lay.keyA);
+                res.rowsA = partition(ra, partDir, "a", partitions, lay.keyA, fA);
                 progress.accept("Partitioning test run (" + res.rowsA + " baseline rows read)");
-                res.rowsB = partition(rb, partDir, "b", partitions, lay.keyB);
+                res.rowsB = partition(rb, partDir, "b", partitions, lay.keyB, fB);
             }
             res.partitions = partitions;
             res.threads = Math.min(partitions, st.effectiveThreads());
@@ -74,6 +99,10 @@ public class DiffEngine {
                     final int part = p;
                     fs.add(pool.submit(() -> {
                         Partial partial = diffPartition(partDir, part, lay, st);
+                        if (req.partitionSink != null) {
+                            req.partitionSink.accept("a", part, partDir.resolve("a-" + part + ".bin"));
+                            req.partitionSink.accept("b", part, partDir.resolve("b-" + part + ".bin"));
+                        }
                         merger.merge(partial);
                         try { Files.deleteIfExists(partDir.resolve("a-" + part + ".bin")); Files.deleteIfExists(partDir.resolve("b-" + part + ".bin")); }
                         catch (IOException ignored) { }
@@ -205,13 +234,62 @@ public class DiffEngine {
     }
 
     // ------------------------------------------------------------------ step 1: partition
-    private long partition(RowReader r, Path dir, String prefix, int partitions, int[] keyIdx) throws IOException {
+    /** Partition a raw key (values trimmed and joined by DiffResult.SEP) lands in. Stable across JVMs. */
+    public static int partitionOf(String rawKey, int partitions) {
+        return partitions <= 1 ? 0 : Math.floorMod(rawKey.hashCode(), partitions);
+    }
+
+    /** Raw key of a row (key columns trimmed, joined by DiffResult.SEP). */
+    public static String rawKey(String[] row, List<String> headers, List<String> keyColumns) {
+        int[] idx = new int[keyColumns.size()];
+        for (int i = 0; i < idx.length; i++) {
+            idx[i] = headers.indexOf(keyColumns.get(i));
+            if (idx[i] < 0) throw new IllegalArgumentException("Key column " + keyColumns.get(i) + " not in " + headers);
+        }
+        return join(row, idx);
+    }
+
+    /** Row predicate: any filter's column values in its value set, or (keys != null) the row's key in keys. */
+    static final class RowFilter {
+        final int[][] idx;
+        final List<Set<String>> values = new ArrayList<>();
+        final Set<String> keys;
+
+        RowFilter(List<DiffRequest.KeyFilter> filters, List<String> headers, String side, Set<String> keys) {
+            this.keys = keys;
+            if (filters == null) { idx = new int[0][]; return; }
+            idx = new int[filters.size()][];
+            for (int i = 0; i < idx.length; i++) {
+                idx[i] = indexes(filters.get(i).columns, headers, side, "filter");
+                values.add(filters.get(i).values == null ? Set.of() : filters.get(i).values);
+            }
+        }
+
+        boolean test(String[] row, String key) {
+            if (keys != null) return keys.contains(key);
+            for (int i = 0; i < idx.length; i++) if (values.get(i).contains(join(row, idx[i]))) return true;
+            return false;
+        }
+    }
+
+    private static void collectKeys(Path file, String name, FeedConfig cfg, RowFilter f, int[] keyIdx, Set<String> keys) throws IOException {
+        try (RowReader r = DatasetReaders.open(file, name, cfg)) {
+            String[] row;
+            while ((row = r.next()) != null) {
+                String k = join(row, keyIdx);
+                if (f.test(row, k)) keys.add(k);
+            }
+        }
+    }
+
+    private long partition(RowReader r, Path dir, String prefix, int partitions, int[] keyIdx, RowFilter filter) throws IOException {
         long n = 0;
         try (PartitionFiles.Writer w = new PartitionFiles.Writer(dir, prefix, partitions)) {
             String[] row;
             while ((row = r.next()) != null) {
-                int p = partitions == 1 ? 0 : Math.floorMod(join(row, keyIdx).hashCode(), partitions);
-                w.write(p, row);
+                String k = join(row, keyIdx);
+                if (filter != null && !filter.test(row, k)) continue;
+                w.write(partitionOf(k, partitions), row);
                 n++;
             }
         }

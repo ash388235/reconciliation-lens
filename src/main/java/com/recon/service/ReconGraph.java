@@ -124,6 +124,30 @@ public final class ReconGraph {
         m.put("rowsA", rowsA);
         m.put("rowsB", rowsB);
         m.put("issues", issues);
+        if (job.isOnDemand(feed)) {
+            m.put("onDemand", true);
+            m.put("diffed", true);
+        }
+        return m;
+    }
+
+    /** Link stats for an on-demand feed not yet diffed for these values: counts unknown until somebody drills in. */
+    private Map<String, Object> pendingStats(Link l, Set<String> values, boolean forward) {
+        String feed = forward ? l.to : l.from;
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("link", l.id);
+        m.put("feed", feed);
+        m.put("feedName", feedName(feed));
+        m.put("label", l.label);
+        m.put("direction", forward ? "down" : "up");
+        m.put("groups", new ArrayList<>(values));
+        m.put("display", values.stream().map(ResultViews::display).toList());
+        m.put("grouping", null);
+        m.put("rowsA", null);
+        m.put("rowsB", null);
+        m.put("issues", null);
+        m.put("onDemand", true);
+        m.put("diffed", false);
         return m;
     }
 
@@ -132,11 +156,13 @@ public final class ReconGraph {
         List<Map<String, Object>> out = new ArrayList<>();
         for (Link l : job.setup.linksFrom(feed)) {
             Set<String> v = fromValues(l, e);
-            if (!v.isEmpty()) out.add(stats(l, v, true));
+            if (v.isEmpty()) continue;
+            out.add(job.covered(l.to, l.toColumns, v) ? stats(l, v, true) : pendingStats(l, v, true));
         }
         for (Link l : job.setup.linksTo(feed)) {
             Set<String> v = toValues(l, e);
-            if (!v.isEmpty()) out.add(stats(l, v, false));
+            if (v.isEmpty()) continue;
+            out.add(job.covered(l.from, l.fromColumns, v) ? stats(l, v, false) : pendingStats(l, v, false));
         }
         return out;
     }
@@ -157,18 +183,43 @@ public final class ReconGraph {
         Entry row = null;
         if (key != null) {
             row = xi.byKey(key);
+            if (row == null && job.ensure(feed, xr.keyColumns, List.of(key))) {
+                xi = idx(feed);
+                row = xi.byKey(key);
+            }
             if (row == null) throw new NoSuchElementException(feedName(feed) + " " + ResultViews.display(key) + " not found among stored rows");
             out.put("key", row.keyValues());
             out.put("status", row.kind().name());
             out.put("changes", xi.changes(row));
             out.put("deltas", numericDeltas(xi, row));
+            prefetch(feed, List.of(row), new HashSet<>(Set.of(feed)), 0);
             out.put("rootCauses", rootCauses(feed, row, new HashSet<>(Set.of(feed)), 0).stream().map(this::chainJson).toList());
         }
         List<Map<String, Object>> links = new ArrayList<>();
         for (Link l : job.setup.linksFrom(feed)) links.add(explainLink(l, row, key, measure, xi));
         out.put("links", links);
         if (row != null) out.put("usedBy", usedBy(feed, row));
+        Map<String, Object> od = job.onDemandInfo(feed);
+        if (od != null) out.putAll(od);
         return out;
+    }
+
+    /**
+     * Before walking reference chains from {@code rows}, diff the on-demand reference feeds they lead to, one batch
+     * per hop (instead of one diff per row): e.g. all collateral ids of the changed trades, then all their securities.
+     */
+    void prefetch(String feed, Collection<Entry> rows, Set<String> visited, int depth) {
+        if (depth >= MAX_DEPTH || rows.isEmpty()) return;
+        for (Link l : job.setup.linksFrom(feed)) {
+            if (visited.contains(l.to) || !isLookup(l)) continue;
+            Set<String> vals = new LinkedHashSet<>();
+            for (Entry e : rows) vals.addAll(fromValues(l, e));
+            if (vals.isEmpty()) continue;
+            job.ensure(l.to, l.toColumns, vals);
+            Set<String> next = new HashSet<>(visited);
+            next.add(l.to);
+            prefetch(l.to, linkedRows(l, vals), next, depth + 1);
+        }
     }
 
     private Map<String, Object> numericDeltas(ResultIndex xi, Entry row) {
@@ -182,6 +233,13 @@ public final class ReconGraph {
     }
 
     private Map<String, Object> explainLink(Link l, Entry xRow, String xKey, String measure, ResultIndex xi) {
+        if (job.isOnDemand(l.to)) {
+            // pull the linked rows: of this X row, or (whole feed) of every X row with a difference
+            Set<String> want = new LinkedHashSet<>();
+            if (xRow != null) want.addAll(fromValues(l, xRow));
+            else for (Entry e : xi.all()) if (e.hasIssue()) want.addAll(fromValues(l, e));
+            job.ensure(l.to, l.toColumns, want);
+        }
         ResultIndex yi = idx(l.to);
         DiffResult yr = yi.result();
         Map<String, Object> m = new LinkedHashMap<>();
@@ -200,6 +258,7 @@ public final class ReconGraph {
         } else {
             rows = linkedRows(l, scope).stream().filter(Entry::hasIssue).toList();
         }
+        prefetch(l.to, rows.stream().filter(e -> e.kind() == Kind.DIFF).toList(), new HashSet<>(Set.of(l.from, l.to)), 0);
 
         // measures: numeric columns of Y; default = changed numeric X column that Y also has
         List<String> numericY = yr.compareColumns.stream().filter(yi::isNumeric).toList();
@@ -309,6 +368,8 @@ public final class ReconGraph {
                 });
         m.put("drivers", drivers);
         m.put("rowsWithIssues", rows.size());
+        Map<String, Object> od = job.onDemandInfo(l.to);
+        if (od != null) m.putAll(od);
 
         // reconciliation of the measure between levels: X delta vs sum of Y deltas
         if (xRow != null && pm != null && xi.isNumeric(pm)) {
@@ -365,6 +426,7 @@ public final class ReconGraph {
             if (!isLookup(l)) continue;          // root causes come from reference lookups (link points at the target's key)
             Set<String> vals = fromValues(l, e);
             if (vals.isEmpty()) continue;
+            job.ensure(l.to, l.toColumns, vals);       // normally already done by prefetch()
             Set<String> next = new HashSet<>(visited);
             next.add(l.to);
             for (Entry z : linkedRows(l, vals)) {
@@ -472,6 +534,7 @@ public final class ReconGraph {
         List<Map<String, Object>> out = new ArrayList<>();
         for (Link l : job.setup.linksTo(feed)) {
             Set<String> vals = toValues(l, row);
+            job.ensure(l.from, l.fromColumns, vals);
             List<Entry> refs = referencingRows(l, vals);
             if (refs.isEmpty() && vals.isEmpty()) continue;
             Map<String, Object> s = stats(l, vals, false);
@@ -492,6 +555,13 @@ public final class ReconGraph {
     /** Changed rows of a feed ranked by how many rows reference them (directly) and whether those changed. */
     public List<Map<String, Object>> impact(String feed, int limit) {
         ResultIndex fi = idx(feed);
+        // on-demand referencing feeds: one filtered diff per link for every changed row, not one per row
+        for (Link l : job.setup.linksTo(feed)) {
+            if (!job.isOnDemand(l.from)) continue;
+            Set<String> vals = new LinkedHashSet<>();
+            for (Entry e : fi.all()) if (e.hasIssue()) vals.addAll(toValues(l, e));
+            job.ensure(l.from, l.fromColumns, vals);
+        }
         List<Map<String, Object>> out = new ArrayList<>();
         for (Entry e : fi.all()) {
             if (!e.hasIssue()) continue;
