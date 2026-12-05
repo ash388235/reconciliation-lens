@@ -154,8 +154,8 @@ When a feed finishes, everything needed to serve the review later is written to 
 
 * Write order makes the job atomic: results and source partitions first, `job.json` with `status=DONE` last.
   Local writes go to a temp file then an atomic rename. A reader that sees `DONE` sees complete results.
-* Size: 1M detail rows x 15 columns is ~40-80 MB gzip'd and loads in a few seconds. The source index is about
-  the size of the gzip'd inputs.
+* Size (measured, section 8): a 1M-trade job stores 34 MB of results and a 109 MB source index for 313 MB of
+  input; it reloads in ~2 s. The codec writes/reads 300k detail rows of 12 columns in ~1 s each.
 * Implemented now: `ResultStore` interface (`LocalDirResultStore`, `S3ResultStore`), `JobRepository`
   (meta JSON + codec), `DiffResultCodec`, source partitions, on-demand partial results persisted as they grow.
 
@@ -253,6 +253,7 @@ points somebody drills into**:
 | store write fails | job FAILED with the error; partial files not visible (no DONE meta) | retries with backoff |
 | source changed after the run | lookup warns `sourceChanged: true` | keep a copy / version id (S3 versioning) |
 | corrupt / old result file | codec has magic + version; load error surfaces as 500 with message | migration on read |
+| two nodes drill the same job | before an on-demand diff a node merges the coverage another node stored; results stay one union (last writer wins, nothing double counted) | conditional writes (S3 `If-Match`) to avoid repeated work |
 | memory pressure | LRU of loaded jobs; detail-row caps; partition size bounds heap | off-heap / mmap'd result columns |
 
 Security notes: server-side paths are restricted to `recon.input-root`; S3 credentials come from the default AWS
@@ -272,3 +273,38 @@ credential chain (env, profile, instance/pod role), never from config files in t
 | `recon.s3.region` | (SDK default) | AWS region for `s3://` sources and the S3 result store |
 | `recon.s3.endpoint` | (AWS) | custom endpoint (MinIO, LocalStack, on-prem S3) |
 | `recon.s3.path-style` | false | path-style addressing (MinIO etc.) |
+| `recon.job-stale-seconds` | 120 | a running job not re-written for this long is shown as interrupted |
+
+## 8. Measured (4-core container, `-Xmx6g`, local result store)
+
+Demo lineage generated with `tools/generate_demo_data.py /tmp/big --trades 1000000 --portfolios 40`
+(1M trades / 313 MB, 143k collateral, 40k securities), feeds given as NAS-style paths under `recon.input-root`.
+
+| Step | Time |
+|---|---|
+| full job, 4 feeds (partition, diff, save results + source index) | 17 s (trades: 2.4 s + 2.2 s partitioning, ~10 s diff + save) |
+| same setup with trades/collateral/securities on demand | 0.1 s (headers only) |
+| first drill into one portfolio (25k trades) on the on-demand job: filtered diff of trades (2 passes over 313 MB), then 4,065 collateral and 3,913 securities, full root-cause explain | 7.2 s |
+| same drill again (cached) | 0.07 s |
+| explain of that portfolio on the fully diffed job | 0.25 s |
+| root causes / reconciliation of the on-demand job vs the full job | identical (also asserted by `PersistenceAndOnDemandTest` on the small demo) |
+| source-row lookup (one partition of ~16 MB gzip read) | 0.11-0.16 s |
+| after a restart: job list / open job (reload 4 results, 34 MB) / explain / on-demand explain | 0.23 s / 2.3 s / 0.24 s / 0.46 s |
+
+The S3 path (sources `s3://...`, result store `s3://bucket/prefix`) was exercised end to end against an
+S3-compatible endpoint (moto), including a second server instance with an empty local disk reopening the job,
+running further on-demand diffs from the S3 sources and serving source rows from S3.
+
+## 9. API added for this design
+
+| Method | Path | |
+|---|---|---|
+| GET | `/api/jobs/{id}/source?feed=&key=&side=A\|B` | full original row(s) of a key: `headers`, `row`, `rows`, `found`, `source` (`index` / `dataset` / `memory`), `location`, `sourceChanged` (dataset re-reads only) |
+| DELETE | `/api/jobs/{id}` | delete a finished job from memory and the result store |
+| POST | `/api/uploads/server-file` `{path}` | now also accepts `s3://bucket/key` (spooled, previewed, returns an `uploadId`) |
+| POST | `/api/jobs` | feeds may set `"onDemand": true`; `baseline`/`testrun` may be upload ids, NAS paths or `s3://` URIs |
+
+Additive response fields (existing shapes unchanged): feeds of `GET /api/jobs[/{id}]` carry `onDemand`,
+`diffedValues` (`[{columns, values}]`), `diffedCount`, and status `ON_DEMAND` until first drilled into;
+`summary`, `rows`, `explain` (top level and per link) carry the same fields for on-demand feeds; row `links`
+entries to an on-demand feed not yet diffed for that row have `"diffed": false` and `rowsA`/`rowsB`/`issues` = null.

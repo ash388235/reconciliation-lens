@@ -75,7 +75,15 @@ The UI/API only talk to the engine through `DiffRunner` (today `LocalDiffRunner`
 | `recon.engine.threads` | 0 (auto) | diff threads |
 | `recon.engine.max-detail-rows` | 1000000 | detail rows kept per category |
 | `recon.engine.max-equal-rows` | 200000 | fully matching rows kept for the "all keys" view |
-| `recon.max-jobs` | 20 | reconciliations kept in memory |
+| `recon.max-jobs` | 20 | reconciliations whose results stay loaded in memory (default for `recon.job-cache-size`) |
+| `recon.result-store` | `<work-dir>/results` | where finished jobs are saved: directory (local / NAS) or `s3://bucket/prefix` |
+| `recon.source-index` | `partitions` | keep key-hash partitions of the inputs for fast source-row lookups (`none` = re-read the files) |
+| `recon.source-cache` | `none` | `memory`: keep a feed's source rows in memory after the first lookup |
+| `recon.result-retention-days` | 0 | delete stored jobs older than this (0 = keep) |
+| `recon.s3.region` / `recon.s3.endpoint` / `recon.s3.path-style` | | S3 settings; credentials from the default AWS chain |
+
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the design (read / diff / save / review / on-demand linked
+diffs / scale-out) and all persistence settings.
 
 ## REST API
 
@@ -89,10 +97,17 @@ The UI/API only talk to the engine through `DiffRunner` (today `LocalDiffRunner`
 | GET | `/api/jobs/{id}/summary?level=parent|child&group=` | summary, optionally for one drill-down group |
 | GET | `/api/jobs/{id}/rows?level=&tab=compare|onlyA|onlyB|dups|groups&filter=diffs|all|equal&column=&search=&page=&size=` | rows |
 | GET | `/api/jobs/{id}/export?level=&group=` | Excel report |
+| GET | `/api/jobs/{id}/source?feed=&key=&side=A\|B` | full original row(s) of a key, read back from the source data |
+| DELETE | `/api/jobs/{id}` | delete a stored reconciliation |
+
+Feed inputs (`baseline` / `testrun` in `POST /api/jobs`) can be upload ids, server / NAS paths under
+`recon.input-root`, or `s3://bucket/key`. A feed with `"onDemand": true` is diffed only for the rows a user drills
+into (and for what root-cause analysis needs), not up front.
 
 Example config is in `examples/basel_portfolio.json` and `examples/basel_trades.json` (also created as saved feeds on first start).
 
 ## Current limits
-- Results are kept in memory (last 20 runs) and are gone after a restart; uploads stay on disk in `recon-data/`.
+- Results are saved to the result store when a run finishes and reload after a restart or on another server
+  sharing the store; uploads stay on disk in `recon-data/uploads` (put it on a NAS for several servers).
 - Excel inputs are read fully (Excel itself caps at ~1M rows); use CSV/text for the big feeds.
 - No login yet.

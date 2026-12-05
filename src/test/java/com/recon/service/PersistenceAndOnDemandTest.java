@@ -169,6 +169,29 @@ class PersistenceAndOnDemandTest {
         assertEquals(true, src.get("found"));
     }
 
+    @Test
+    void twoServersDrillingTheSameJobShareOnDemandWork() throws Exception {
+        Node n1 = node("partitions", "none");
+        String id = await(n1.jobs(), n1.jobs().submit(demo(n1, true)).id).id;
+        Node n2 = node("partitions", "none");
+        ReconJob a = n1.jobs().get(id), b = n2.jobs().get(id);
+        assertNotSame(a, b);
+
+        assertTrue(a.ensure("trades", List.of("portfolio_id"), List.of("P001")));
+        int logBefore = b.logCopy().size();
+        // server 2 asks for the same portfolio: it adopts server 1's stored result instead of diffing again
+        assertTrue(b.ensure("trades", List.of("portfolio_id"), List.of("P001")));
+        assertEquals(logBefore, b.logCopy().size(), "no new on-demand diff ran on server 2");
+        assertEquals(a.result("trades").rowsA, b.result("trades").rowsA);
+        // server 2 asks for another one: its result is the union, so server 1's work is kept
+        assertTrue(b.ensure("trades", List.of("portfolio_id"), List.of("P002")));
+        assertTrue(b.covered("trades", List.of("portfolio_id"), List.of("P001", "P002")));
+        assertEquals(b.result("trades").groups.get(0).keySet().containsAll(Set.of("P001", "P002")), true);
+        ReconJob c = node("partitions", "none").jobs().get(id);
+        assertTrue(c.covered("trades", List.of("portfolio_id"), List.of("P001", "P002")));
+        assertEquals(b.result("trades").rowsA, c.result("trades").rowsA);
+    }
+
     private static String firstDiff(ReconJob j, String feed) {
         return j.index(feed).all().stream().filter(e -> e.kind() == ResultIndex.Kind.DIFF).findFirst().orElseThrow().key();
     }

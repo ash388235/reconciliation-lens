@@ -240,6 +240,15 @@ public class JobService {
             Set<String> missing = new LinkedHashSet<>(want);
             if (cov != null) synchronized (cov) { missing.removeAll(cov.values); }
             if (missing.isEmpty()) return false;
+            if (job.status == ReconJob.Status.DONE && adoptStoredCoverage(job, feedId, fs)) {
+                // another server already diffed more of this feed: start from its stored result
+                cov = fs.coverage(columns);
+                if (cov != null) synchronized (cov) { missing.removeAll(cov.values); }
+                if (missing.isEmpty()) {
+                    job.setResult(feedId, repo.loadResult(job, feedId));
+                    return true;
+                }
+            }
             List<DiffRequest.KeyFilter> filters = new ArrayList<>();
             for (ReconJob.Coverage c : fs.coverage) {
                 Set<String> v;
@@ -275,6 +284,31 @@ public class JobService {
             } catch (IOException e) {
                 throw new IllegalStateException("On-demand diff of " + f.config.name + " failed: " + e.getMessage(), e);
             }
+        }
+    }
+
+    /**
+     * Several servers may drill into the same job: merge the coverage another server persisted into ours, so the
+     * next filtered diff includes its values (results stay one coherent union; work is not lost). True if it grew.
+     */
+    private boolean adoptStoredCoverage(ReconJob job, String feedId, ReconJob.FeedState fs) {
+        try {
+            ReconJob stored = repo.load(job.id);
+            ReconJob.FeedState sf = stored == null ? null : stored.feeds.get(feedId);
+            if (sf == null) return false;
+            boolean grew = false;
+            for (ReconJob.Coverage sc : sf.coverage) {
+                ReconJob.Coverage mine = fs.coverage(sc.columns);
+                if (mine == null) {
+                    mine = new ReconJob.Coverage(sc.columns);
+                    fs.coverage.add(mine);
+                }
+                synchronized (mine) { grew |= mine.values.addAll(sc.values); }
+            }
+            return grew;
+        } catch (Exception e) {
+            log.debug("Could not re-read stored coverage of {}/{}", job.id, feedId, e);
+            return false;
         }
     }
 
