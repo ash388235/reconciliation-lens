@@ -220,7 +220,25 @@ public final class ReconGraph {
                 out.put("annotation", ef == null ? null : ef.json());
             }
             prefetch(feed, List.of(row), new HashSet<>(Set.of(feed)), 0);
-            out.put("rootCauses", rootCauses(feed, row, new HashSet<>(Set.of(feed)), 0).stream().map(this::chainJson).toList());
+            if (row.kind() == Kind.DIFF) {
+                RowCause rc = classify(feed, row, new HashSet<>(Set.of(feed)));
+                out.put("rootCauses", rc.chains().stream().map(this::chainJson).toList());
+                Map<String, Object> cj = new LinkedHashMap<>();
+                cj.put("kind", rc.kind());
+                cj.put("driverId", rc.id());
+                cj.put("ownInputColumns", rc.kind().equals("REFERENCE_CHANGE") ? List.of() : rc.own());
+                if (rc.roots() != null) cj.put("rootCauses", rc.roots().stream().map(this::rootRef).toList());
+                if (!rc.chains().isEmpty()) cj.put("rootChanges", rootChanges(rc.chains()));
+                cj.put("label", switch (rc.kind()) {
+                    case "REFERENCE_CHANGE" -> "Changed because of reference data: " + bucketLabel(rc.chains());
+                    case "MIXED" -> mixedLabel(bucketLabel(rc.chains()), feed, rc.own());
+                    default -> "Own change (no linked reference change drove it): " + String.join(", ", rc.own());
+                });
+                out.put("cause", cj);
+                out.put("unaffectedBy", rc.unaffected());
+            } else {
+                out.put("rootCauses", rootCauses(feed, row, new HashSet<>(Set.of(feed)), 0).stream().map(this::chainJson).toList());
+            }
         } else if (keys != null) {
             job.ensure(feed, xr.keyColumns, keys);
             xi = idx(feed);
@@ -356,30 +374,37 @@ public final class ReconGraph {
             String from = null, to = null;
             List<String> roots = null;
             List<List<Step>> chains = List.of();
+            List<String> ownIn = null;
             if (e.kind() == Kind.ONLY_A) { kind = "REMOVED"; cause = "REMOVED"; label = "Not in test run (removed)"; }
             else if (e.kind() == Kind.ONLY_B) { kind = "ADDED"; cause = "ADDED"; label = "New in test run (added)"; }
+            else if (e.kind() == Kind.EQUAL) { kind = "DUPLICATE"; cause = "DUPLICATE"; label = "Duplicate key: values equal, but the key has several rows (only the first was compared)"; }
             else {
-                chains = rootCauses(l.to, e, new HashSet<>(Set.of(l.from, l.to)), 0);
                 String[] mv = toGi >= 0 ? moved(e, toGi, scope) : null;
+                RowCause rc = mv != null ? null : classify(l.to, e, new HashSet<>(Set.of(l.from, l.to)));
                 if (mv != null) {
                     kind = "MOVED";
                     from = mv[0]; to = mv[1];
                     cause = movedId(from, to);
                     label = mv[2];
-                } else if (!chains.isEmpty()) {
-                    kind = "REFERENCE_CHANGE";
-                    // bucket by root cause only (deepest changed reference rows); own changed columns are counted apart
-                    roots = rootIds(chains);
-                    cause = "REF:" + String.join("+", roots);
+                } else if (!rc.chains().isEmpty()) {
+                    chains = rc.chains();
+                    kind = rc.kind();
+                    // bucket by root cause (deepest changed reference rows); MIXED also by the row's own input columns
+                    roots = rc.roots();
+                    cause = rc.id();
                     Map<String, List<List<Step>>> byRoot = new TreeMap<>();
                     for (List<Step> ch : chains) byRoot.computeIfAbsent(ch.get(ch.size() - 1).id(), k -> new ArrayList<>()).add(ch);
                     List<String> labels = new ArrayList<>();
                     for (List<List<Step>> chs : byRoot.values()) labels.add(rootLabel(chs));
                     label = String.join(" + ", labels);
+                    if (kind.equals("MIXED")) {
+                        ownIn = rc.own();
+                        label = mixedLabel(label, l.to, ownIn);
+                    }
                 } else {
                     kind = "OWN_CHANGE";
                     List<String> cc = yi.changedColumns(e);
-                    cause = "OWN:" + String.join(",", cc);
+                    cause = rc.id();
                     label = feedName(l.to) + " values changed: " + String.join(", ", cc);
                 }
             }
@@ -389,7 +414,8 @@ public final class ReconGraph {
             b.from = from;
             b.to = to;
             if (roots != null) b.roots = roots;
-            if (b.label == null || !kind.equals("REFERENCE_CHANGE")) b.label = label;
+            if (b.label == null || !(kind.equals("REFERENCE_CHANGE") || kind.equals("MIXED"))) b.label = label;
+            if (ownIn != null) b.ownInputs = ownIn;
             for (String c : yi.changedColumns(e)) b.own.merge(c, 1, Integer::sum);
             if (!chains.isEmpty()) {
                 if (b.chains == null) b.chains = new ArrayList<>();
@@ -417,7 +443,8 @@ public final class ReconGraph {
                     Map<String, Object> d = new LinkedHashMap<>();
                     d.put("kind", b.kind);
                     d.put("driverId", b.id);
-                    d.put("label", b.chains != null && "REFERENCE_CHANGE".equals(b.kind) ? bucketLabel(b) : b.label);
+                    d.put("label", b.chains != null && "REFERENCE_CHANGE".equals(b.kind) ? bucketLabel(b)
+                            : b.chains != null && "MIXED".equals(b.kind) ? mixedLabel(bucketLabel(b), l.to, b.ownInputs) : b.label);
                     d.put("count", b.count);
                     Map<String, String> deltas = new LinkedHashMap<>();
                     b.deltas.forEach((k, v) -> deltas.put(k, CellComparer.plain(v)));
@@ -429,6 +456,12 @@ public final class ReconGraph {
                     d.put("ownColumns", own);
                     if (b.from != null) { d.put("from", b.from); d.put("to", b.to); }
                     if (b.roots != null) d.put("rootCauses", b.roots.stream().map(this::rootRef).toList());
+                    if (b.chains != null) d.put("rootChanges", rootChanges(b.chains));
+                    if (b.ownInputs != null) {
+                        d.put("ownInputColumns", b.ownInputs);
+                        d.put("splitNote", "These rows changed because of the reference data AND their own inputs ("
+                                + String.join(", ", b.ownInputs) + "). The change is not split between the causes: it is shown here in full.");
+                    }
                     d.put("samples", b.samples);
                     Map<String, Object> sc = new LinkedHashMap<>();
                     sc.put("feed", l.to);
@@ -470,9 +503,13 @@ public final class ReconGraph {
             rec.put("unexplained", CellComparer.plain(xd.subtract(yd)));
             rec.put("explainedPct", xd.signum() == 0 ? null : ResultViews.pctOf(yd, xd));
             if (review != null) {
-                rec.put("reviewedDelta", CellComparer.plain(reviewed));
-                rec.put("unreviewedDelta", CellComparer.plain(xd.subtract(reviewed)));
-                rec.put("reviewedPct", xd.signum() == 0 ? null : ResultViews.pctOf(reviewed, xd));
+                // one definition everywhere: unexplained = change minus what reviewed rows below (or the row itself) explain
+                BigDecimal un = unexplained(l.from, xRows != null ? xRows : xi.all(), pm);
+                BigDecimal rv = xd.subtract(un);
+                rec.put("reviewedDelta", CellComparer.plain(rv));
+                rec.put("unreviewedDelta", CellComparer.plain(un));
+                rec.put("reviewedPct", xd.signum() == 0 ? null : ResultViews.pctOf(rv, xd));
+                rec.put("childReviewedDelta", CellComparer.plain(reviewed));
             }
             m.put("reconciliation", rec);
         }
@@ -534,7 +571,7 @@ public final class ReconGraph {
         String self = ReviewSnapshot.causeId(feed, e.key());
         if (e.kind() == Kind.ONLY_A) return new ReviewSnapshot.DriverInfo("REMOVED", List.of(self));
         if (e.kind() == Kind.ONLY_B) return new ReviewSnapshot.DriverInfo("ADDED", List.of(self));
-        if (e.kind() == Kind.EQUAL) return new ReviewSnapshot.DriverInfo(null, List.of());
+        if (e.kind() == Kind.EQUAL) return e.duplicate() ? new ReviewSnapshot.DriverInfo("DUPLICATE", List.of(self)) : new ReviewSnapshot.DriverInfo(null, List.of());
         DiffResult r = job.result(feed);
         for (Link l : job.setup.linksTo(feed)) {
             if (r.keyColumns.equals(l.toColumns)) continue;
@@ -542,18 +579,125 @@ public final class ReconGraph {
             String[] mv = gi < 0 ? null : moved(e, gi, null);
             if (mv != null) return new ReviewSnapshot.DriverInfo(movedId(mv[0], mv[1]), List.of(self));
         }
-        List<List<Step>> chains = rootCauses(feed, e, new HashSet<>(Set.of(feed)), 0);
-        if (!chains.isEmpty()) {
-            List<String> roots = rootIds(chains);
-            return new ReviewSnapshot.DriverInfo("REF:" + String.join("+", roots), roots);
-        }
-        return new ReviewSnapshot.DriverInfo("OWN:" + String.join(",", idx(feed).changedColumns(e)), List.of(self));
+        RowCause rc = classify(feed, e, new HashSet<>(Set.of(feed)));
+        if (rc.kind().equals("REFERENCE_CHANGE")) return new ReviewSnapshot.DriverInfo(rc.id(), rc.roots());
+        if (rc.kind().equals("MIXED"))       // explained only when both the reference roots and the row's own change are reviewed
+            return ReviewSnapshot.DriverInfo.mixed(rc.id(), rc.roots(), self, rc.own(), derivedColumns(feed));
+        return new ReviewSnapshot.DriverInfo(rc.id(), List.of(self));
     }
 
     /** Effective review status of a row (null without annotations). */
     public ReviewSnapshot.Effective effective(String feed, Entry e) {
         if (review == null || review.isEmpty() || !e.hasIssue()) return null;
-        return review.effective(feed, e.key(), () -> driverInfo(feed, e));
+        return rowReview(feed, e).effective();
+    }
+
+    /**
+     * Review of one row with issues: its effective status and what of its change is still unexplained, per summable
+     * column. Order: the row's own review (ROW, DRIVER, CAUSE); else the roll-up of its children (rows of a linked
+     * detail feed, e.g. a portfolio's trades): every child with a difference is reviewed as EXPECTED / EXPLAINED, the
+     * row's changed columns are all numeric and its shared measures reconcile with the children's changes within
+     * tolerance -> "explained via children" (via CHILDREN); else the FEED review. Unexplained amount of a row that is
+     * not explained = its change minus the change of its reviewed children (for columns that exist on the children).
+     */
+    public record RowReview(ReviewSnapshot.Effective effective, Map<String, BigDecimal> unexplained) {}
+
+    private final Map<String, RowReview> reviewCache = new HashMap<>();
+
+    public RowReview rowReview(String feed, Entry e) { return rowReview(feed, e, 0); }
+
+    private RowReview rowReview(String feed, Entry e, int depth) {
+        String ck = feed + "\u0000" + e.key();
+        RowReview cached = reviewCache.get(ck);
+        if (cached != null) return cached;
+        ResultIndex ix = idx(feed);
+        DiffResult r = ix.result();
+        Map<String, BigDecimal> deltas = new LinkedHashMap<>();
+        for (int i = 0; i < r.compareColumns.size(); i++) if (r.hasTotal(i)) {
+            BigDecimal d = ix.delta(e, r.compareColumns.get(i));
+            if (d != null && d.signum() != 0) deltas.put(r.compareColumns.get(i), d);
+        }
+        RowReview out;
+        if (review == null || review.isEmpty() || !e.hasIssue()) out = new RowReview(null, e.hasIssue() ? deltas : Map.of());
+        else {
+            ReviewSnapshot.Effective own = review.effectiveOwn(feed, e.key(), () -> driverInfo(feed, e));
+            if (own != null) out = new RowReview(own, own.explained() ? Map.of() : deltas);
+            else {
+                Children ch = depth < MAX_DEPTH ? children(feed, e, depth) : null;
+                Map<String, BigDecimal> un = new LinkedHashMap<>(deltas);
+                if (ch != null) ch.explained.forEach((c, v) -> { if (r.compareColumns.contains(c)) un.merge(c, v.negate(), BigDecimal::add); });
+                un.values().removeIf(v -> v.signum() == 0);
+                ReviewSnapshot.Effective ef = ch != null && ch.all && ch.reconciles ? new ReviewSnapshot.Effective(ch.status, "CHILDREN", null) : null;
+                if (ef == null) ef = review.feedEffective(feed);
+                out = new RowReview(ef, ef != null && ef.explained() ? Map.of() : un);
+            }
+        }
+        reviewCache.put(ck, out);
+        return out;
+    }
+
+    /** Roll-up of the reviewed children of a row (first detail link with changed children). */
+    private record Children(boolean all, boolean reconciles, String status, Map<String, BigDecimal> explained) {}
+
+    private Children children(String feed, Entry e, int depth) {
+        for (Link l : job.setup.linksFrom(feed)) {
+            if (isLookup(l)) continue;
+            Set<String> vals = fromValues(l, e);
+            if (vals.isEmpty() || !job.covered(l.to, l.toColumns, vals)) continue;
+            ResultIndex ci = idx(l.to);
+            if (ci == null) continue;
+            DiffResult cr = ci.result();
+            int gi = cr.keyColumns.equals(l.toColumns) ? -1 : cr.groupingIndex(ReconSetup.toGrouping(l));
+            List<Entry> kids = linkedRows(l, vals).stream().filter(Entry::hasIssue).toList();
+            if (kids.isEmpty()) continue;
+            boolean all = true;
+            boolean allExpected = true;
+            Map<String, BigDecimal> ex = new LinkedHashMap<>(), sum = new LinkedHashMap<>();
+            for (Entry k : kids) {
+                RowReview kr = rowReview(l.to, k, depth + 1);
+                boolean kx = kr.effective() != null && kr.effective().explained();
+                if (!kx) all = false;
+                else if (!"EXPECTED".equals(kr.effective().status())) allExpected = false;
+                for (int i = 0; i < cr.compareColumns.size(); i++) if (cr.hasTotal(i)) {
+                    String c = cr.compareColumns.get(i);
+                    BigDecimal d = contribution(ci, k, c, gi, vals);
+                    if (d == null) continue;
+                    sum.merge(c, d, BigDecimal::add);
+                    if (kx) ex.merge(c, d, BigDecimal::add);
+                }
+            }
+            boolean rec = true;
+            DiffResult pr = job.result(feed);
+            if (e.d() != null) for (int i : e.d().mismatch()) if (!pr.numeric[i]) rec = false;     // e.g. a changed name: not a roll-up
+            ResultIndex pi = idx(feed);
+            for (int i = 0; rec && i < pr.compareColumns.size(); i++) {
+                String c = pr.compareColumns.get(i);
+                if (!pr.hasTotal(i) || !sum.containsKey(c) && !cr.compareColumns.contains(c)) continue;
+                BigDecimal pd = pi.delta(e, c);
+                BigDecimal resid = (pd == null ? BigDecimal.ZERO : pd).subtract(sum.getOrDefault(c, BigDecimal.ZERO)).abs();
+                if (resid.compareTo(BigDecimal.valueOf(Math.max(tolerance(feed, c), 0.01 * kids.size()))) > 0) rec = false;
+            }
+            return new Children(all, rec, allExpected ? "EXPECTED" : "EXPLAINED", ex);
+        }
+        return null;
+    }
+
+    private double tolerance(String feed, String column) {
+        ReconSetup.Feed f = job.setup.feed(feed);
+        if (f == null || f.config == null) return 0;
+        com.recon.engine.ColumnRule cr = f.config.columns.get(column);
+        return cr != null ? cr.tolerance : f.config.defaultTolerance;
+    }
+
+    /** Unexplained change of a column over rows (sum of {@link #rowReview} unexplained amounts). */
+    public BigDecimal unexplained(String feed, Collection<Entry> rows, String column) {
+        BigDecimal t = BigDecimal.ZERO;
+        for (Entry e : rows) {
+            if (!e.hasIssue()) continue;
+            BigDecimal v = rowReview(feed, e).unexplained().get(column);
+            if (v != null) t = t.add(v);
+        }
+        return t;
     }
 
     /** Change of measure c attributable to scope: a row that moved in/out counts only its side inside the scope. */
@@ -569,32 +713,233 @@ public final class ReconGraph {
 
     /** Changed reference rows reachable from row e of feed f through outgoing links. Each chain ends at a root cause. */
     List<List<Step>> rootCauses(String f, Entry e, Set<String> visited, int depth) {
+        return trace(f, e, visited, depth).chains();
+    }
+
+    /**
+     * Result of following a row's reference links: the cause chains (each ends at a root cause), the ids of the links
+     * that drove the row (its dependent columns changed and the referenced row changed), and the changed referenced
+     * rows that did NOT drive it (its dependent columns did not change: e.g. a capped collateral value).
+     */
+    record Trace(List<List<Step>> chains, Set<String> driving, List<Map<String, Object>> unaffected) {}
+
+    Trace trace(String f, Entry e, Set<String> visited, int depth) {
         List<List<Step>> out = new ArrayList<>();
-        if (depth >= MAX_DEPTH) return out;
+        Set<String> driving = new LinkedHashSet<>();
+        List<Map<String, Object>> unaffected = new ArrayList<>();
+        if (depth >= MAX_DEPTH) return new Trace(out, driving, unaffected);
         for (Link l : job.setup.linksFrom(f)) {
             if (visited.contains(l.to)) continue;
             if (!isLookup(l)) continue;          // root causes come from reference lookups (link points at the target's key)
             Set<String> vals = fromValues(l, e);
             if (vals.isEmpty()) continue;
             job.ensure(l.to, l.toColumns, vals);       // normally already done by prefetch()
+            boolean dependent = dependentChanged(l, e);
             Set<String> next = new HashSet<>(visited);
             next.add(l.to);
             for (Entry z : linkedRows(l, vals)) {
                 Step step = new Step(l.to, z.key(), z.kind(), idx(l.to).changes(z));
-                List<List<Step>> deeper = rootCauses(l.to, z, next, depth + 1);
-                if (!deeper.isEmpty()) {
-                    for (List<Step> d : deeper) {
+                if (!dependent) {
+                    // the referenced row changed, but none of this row's columns that depend on it did
+                    if (depth == 0 && z.hasIssue() && unaffected.size() < MAX_SAMPLES) {
+                        Map<String, Object> u = new LinkedHashMap<>();
+                        u.put("link", l.id);
+                        u.put("feed", l.to);
+                        u.put("feedName", feedName(l.to));
+                        u.put("key", ResultViews.display(z.key()));
+                        u.put("rawKey", z.key());
+                        u.put("status", z.kind().name());
+                        u.put("changes", step.changes());
+                        Set<String> dep = dependentColumns(l);
+                        u.put("dependentColumns", dep == null ? List.of() : new ArrayList<>(dep));
+                        unaffected.add(u);
+                    }
+                    continue;
+                }
+                Trace deeper = trace(l.to, z, next, depth + 1);
+                if (!deeper.chains().isEmpty()) {
+                    for (List<Step> d : deeper.chains()) {
                         List<Step> ch = new ArrayList<>();
                         ch.add(step);
                         ch.addAll(d);
                         out.add(ch);
                     }
+                    driving.add(l.id);
+                    // the referenced row also changed its own inputs (e.g. a haircut AND its security's price): it is a root too
+                    if (z.kind() == Kind.DIFF && !ownInputs(l.to, z, deeper.driving()).isEmpty()) out.add(new ArrayList<>(List.of(step)));
                 } else if (z.hasIssue()) {
                     out.add(new ArrayList<>(List.of(step)));
+                    driving.add(l.id);
                 }
             }
         }
+        return new Trace(out, driving, unaffected);
+    }
+
+    // ------------------------------------------------------------------ dependent and derived columns
+    /**
+     * Columns of l.from that depend on the referenced l.to row. Declared on the link (dependentColumns), else inferred
+     * from the data: changed columns of l.from of which at least 80% of the changes are in rows whose referenced row
+     * changed (e.g. trades.collateral_value; not rwa, which also changes with the risk weight). Falls back to the
+     * columns that exist under the same name on both feeds. Null = unknown (then any change counts, as before).
+     */
+    public Set<String> dependentColumns(Link l) {
+        if (l.dependentColumns != null && !l.dependentColumns.isEmpty()) return new LinkedHashSet<>(l.dependentColumns);
+        DiffResult fr = job.result(l.from), tr = job.result(l.to);
+        if (fr == null || tr == null) return null;
+        String ck = "dep:" + l.id + ":" + System.identityHashCode(fr) + ":" + System.identityHashCode(tr);
+        Object c = job.attributionCache.get(ck);
+        if (c == null) {
+            Set<String> v = inferDependent(l, fr, tr);
+            c = v == null ? NONE : v;
+            job.attributionCache.put(ck, c);
+        }
+        @SuppressWarnings("unchecked") Set<String> out = c == NONE ? null : (Set<String>) c;
         return out;
+    }
+
+    private static final Object NONE = new Object();
+    private static final int INFER_ROWS = 200_000;
+
+    private Set<String> inferDependent(Link l, DiffResult fr, DiffResult tr) {
+        ResultIndex fi = idx(l.from);
+        Map<String, int[]> cnt = new LinkedHashMap<>();
+        boolean anyRef = false;
+        int n = 0;
+        for (DiffResult.RowDiff d : fr.diffRows) {
+            if (++n > INFER_ROWS) break;
+            Entry e = new Entry(Kind.DIFF, d, null);
+            Set<String> v = fromValues(l, e);
+            boolean ref = false;
+            if (!v.isEmpty()) {
+                if (!job.covered(l.to, l.toColumns, v)) continue;      // on-demand reference not diffed for it: unknown
+                ref = linkedRows(l, v).stream().anyMatch(Entry::hasIssue);
+            }
+            anyRef |= ref;
+            for (String c : fi.changedColumns(e)) cnt.computeIfAbsent(c, k -> new int[2])[ref ? 0 : 1]++;
+        }
+        if (!anyRef) return null;
+        Set<String> out = new LinkedHashSet<>();
+        cnt.forEach((c, x) -> { if (x[0] > 0 && x[0] >= 0.8 * (x[0] + x[1])) out.add(c); });
+        out.removeAll(l.fromColumns);
+        out.removeAll(fr.keyColumns);
+        if (out.isEmpty()) {
+            for (String c : fr.compareColumns)
+                if (tr.compareColumns.contains(c) && !l.fromColumns.contains(c) && !tr.keyColumns.contains(c)) out.add(c);
+        }
+        return out.isEmpty() ? null : out;
+    }
+
+    /**
+     * Columns of a feed computed from other columns of the same row (outputs such as ead, rwa). Declared on the feed
+     * (derivedColumns), else inferred: columns (other than dependent columns) that changed in at least half of the rows
+     * driven by a reference change; with fewer than 3 such rows, the summable numeric columns (rollup SUM).
+     */
+    public Set<String> derivedColumns(String feed) {
+        ReconSetup.Feed f = job.setup.feed(feed);
+        if (f != null && f.derivedColumns != null) return new LinkedHashSet<>(f.derivedColumns);
+        DiffResult r = job.result(feed);
+        if (r == null) return Set.of();
+        StringBuilder ck = new StringBuilder("der:" + feed + ":" + System.identityHashCode(r));
+        for (Link l : job.setup.linksFrom(feed)) ck.append(':').append(System.identityHashCode(job.result(l.to)));
+        Object c = job.attributionCache.get(ck.toString());
+        if (c == null) {
+            c = inferDerived(feed, r);
+            job.attributionCache.put(ck.toString(), c);
+        }
+        @SuppressWarnings("unchecked") Set<String> out = (Set<String>) c;
+        return out;
+    }
+
+    private Set<String> inferDerived(String feed, DiffResult r) {
+        Set<String> allDep = new HashSet<>();
+        Set<String> linkCols = new HashSet<>(r.keyColumns);
+        List<Link> lookups = new ArrayList<>();
+        for (Link l : job.setup.linksFrom(feed)) {
+            linkCols.addAll(l.fromColumns);
+            if (!isLookup(l)) continue;
+            Set<String> dep = dependentColumns(l);
+            if (dep == null) continue;
+            allDep.addAll(dep);
+            lookups.add(l);
+        }
+        for (Link l : job.setup.linksTo(feed)) if (!r.keyColumns.equals(l.toColumns)) linkCols.addAll(l.toColumns);
+        ResultIndex ix = idx(feed);
+        Map<String, Integer> cnt = new LinkedHashMap<>();
+        int driven = 0, n = 0;
+        for (DiffResult.RowDiff d : r.diffRows) {
+            if (++n > INFER_ROWS) break;
+            Entry e = new Entry(Kind.DIFF, d, null);
+            boolean any = false;
+            for (Link l : lookups) {
+                if (!dependentChanged(l, e)) continue;
+                Set<String> v = fromValues(l, e);
+                if (v.isEmpty() || !job.covered(l.to, l.toColumns, v)) continue;
+                if (linkedRows(l, v).stream().anyMatch(Entry::hasIssue)) { any = true; break; }
+            }
+            if (!any) continue;
+            driven++;
+            for (String c : ix.changedColumns(e)) cnt.merge(c, 1, Integer::sum);
+        }
+        Set<String> out = new LinkedHashSet<>();
+        if (driven >= 3) {
+            final int dn = driven;
+            cnt.forEach((c, x) -> { if (x >= 0.5 * dn && !allDep.contains(c)) out.add(c); });
+        } else {
+            for (int i = 0; i < r.compareColumns.size(); i++) {
+                String c = r.compareColumns.get(i);
+                if (r.hasTotal(i) && !allDep.contains(c) && !linkCols.contains(c)) out.add(c);
+            }
+        }
+        out.removeAll(linkCols);
+        return out;
+    }
+
+    /** True if row e of l.from changed a column that depends on the referenced row (always true when unknown). */
+    public boolean dependentChanged(Link l, Entry e) {
+        if (e.d() == null) return e.hasIssue();
+        Set<String> dep = dependentColumns(l);
+        if (dep == null) return true;
+        for (int i : e.d().mismatch()) if (dep.contains(job.result(l.from).compareColumns.get(i))) return true;
+        return false;
+    }
+
+    /**
+     * Own input changes of a changed row: changed columns minus the dependent columns of the links that drove it and
+     * minus derived columns. Empty = the row changed only because of its references.
+     */
+    public List<String> ownInputs(String feed, Entry e, Set<String> drivingLinks) {
+        List<String> out = new ArrayList<>(idx(feed).changedColumns(e));
+        if (out.isEmpty()) return out;
+        for (String id : drivingLinks) {
+            Link l = job.setup.link(id);
+            if (l == null) continue;
+            Set<String> dep = dependentColumns(l);
+            if (dep == null) return new ArrayList<>();       // unknown dependent columns: attribute it all to the reference
+            out.removeAll(dep);
+        }
+        out.removeAll(derivedColumns(feed));
+        return out;
+    }
+
+    /** How one changed row is explained: kind REFERENCE_CHANGE, MIXED or OWN_CHANGE, its driver id, chains and own inputs. */
+    record RowCause(String kind, String id, List<List<Step>> chains, List<String> roots, List<String> own,
+                    List<Map<String, Object>> unaffected) {}
+
+    RowCause classify(String feed, Entry e, Set<String> visited) {
+        Trace t = trace(feed, e, visited, 0);
+        if (t.chains().isEmpty()) {
+            List<String> cc = idx(feed).changedColumns(e);
+            return new RowCause("OWN_CHANGE", "OWN:" + String.join(",", cc), List.of(), null, cc, t.unaffected());
+        }
+        List<String> own = ownInputs(feed, e, t.driving());
+        List<String> roots = rootIds(t.chains());
+        if (own.isEmpty()) return new RowCause("REFERENCE_CHANGE", "REF:" + String.join("+", roots), t.chains(), roots, own, t.unaffected());
+        return new RowCause("MIXED", mixedId(roots, own), t.chains(), roots, own, t.unaffected());
+    }
+
+    static String mixedId(List<String> roots, List<String> own) {
+        return "MIXED:" + String.join("+", roots) + "|OWN:" + String.join(",", own);
     }
 
     /** A link whose target columns are the target feed's key: each row references at most one row (reference data). */
@@ -656,9 +1001,45 @@ public final class ReconGraph {
         return m;
     }
 
-    private String bucketLabel(Bucket b) {
+    private String bucketLabel(Bucket b) { return bucketLabel(b.chains); }
+
+    private String mixedLabel(String refLabel, String feed, List<String> own) {
+        return "Mixed: " + refLabel + " + own change of " + feedName(feed) + " (" + String.join(", ", own == null ? List.of() : own) + ")";
+    }
+
+    /**
+     * Structured root changes of a set of chains, one per root: {id, feed, feedName, key, rawKey, status, changes[], via[]}
+     * (via: the intermediate feeds and keys the change travelled through), so clients can format the numbers.
+     */
+    private List<Map<String, Object>> rootChanges(List<List<Step>> chains) {
         Map<String, List<List<Step>>> byRoot = new TreeMap<>();
-        for (List<Step> ch : b.chains) byRoot.computeIfAbsent(ch.get(ch.size() - 1).id(), k -> new ArrayList<>()).add(ch);
+        for (List<Step> ch : chains) byRoot.computeIfAbsent(ch.get(ch.size() - 1).id(), k -> new ArrayList<>()).add(ch);
+        List<Map<String, Object>> out = new ArrayList<>();
+        for (List<List<Step>> chs : byRoot.values()) {
+            Step root = chs.get(0).get(chs.get(0).size() - 1);
+            Map<String, Object> m = new LinkedHashMap<>();
+            m.put("id", ReviewSnapshot.causeId(root.feed(), root.key()));
+            m.put("feed", root.feed());
+            m.put("feedName", feedName(root.feed()));
+            m.put("key", ResultViews.display(root.key()));
+            m.put("rawKey", root.key());
+            m.put("status", root.kind().name());
+            m.put("changes", root.changes());
+            LinkedHashMap<String, LinkedHashSet<String>> via = new LinkedHashMap<>();
+            for (List<Step> ch : chs)
+                for (int i = 0; i < ch.size() - 1; i++)
+                    via.computeIfAbsent(ch.get(i).feed(), k -> new LinkedHashSet<>()).add(ResultViews.display(ch.get(i).key()));
+            List<Map<String, Object>> vl = new ArrayList<>();
+            via.forEach((f, keys) -> vl.add(Map.of("feed", f, "feedName", feedName(f), "keys", new ArrayList<>(keys))));
+            m.put("via", vl);
+            out.add(m);
+        }
+        return out;
+    }
+
+    private String bucketLabel(List<List<Step>> chainsIn) {
+        Map<String, List<List<Step>>> byRoot = new TreeMap<>();
+        for (List<Step> ch : chainsIn) byRoot.computeIfAbsent(ch.get(ch.size() - 1).id(), k -> new ArrayList<>()).add(ch);
         List<String> labels = new ArrayList<>();
         for (List<List<Step>> chs : byRoot.values()) labels.add(rootLabel(chs));
         return String.join(" + ", labels);
@@ -678,27 +1059,64 @@ public final class ReconGraph {
         Map<String, BigDecimal> deltas = new LinkedHashMap<>();
         List<List<Step>> chains;
         List<String> roots;
+        List<String> ownInputs;
         Map<String, Integer> own = new LinkedHashMap<>();
         ReviewSnapshot.Counter review = new ReviewSnapshot.Counter();
     }
 
-    /** Rows of other feeds that reference this row, and whether they changed (flags possibly stale dependants). */
+    /**
+     * Rows of other feeds that reference this row, and whether they changed (flags possibly stale dependants).
+     * A referencing row counts as changed by this row only if one of its dependent columns for the link changed
+     * (e.g. trades.collateral_value for trades -> collateral), not merely because it changed for another reason.
+     */
     private List<Map<String, Object>> usedBy(String feed, Entry row) {
         List<Map<String, Object>> out = new ArrayList<>();
+        Boolean ownChange = null;
+        String upstream = null;
         for (Link l : job.setup.linksTo(feed)) {
             Set<String> vals = toValues(l, row);
             job.ensure(l.from, l.fromColumns, vals);
             List<Entry> refs = referencingRows(l, vals);
             if (refs.isEmpty() && vals.isEmpty()) continue;
             Map<String, Object> s = stats(l, vals, false);
-            long changed = refs.stream().filter(Entry::hasIssue).count();
+            boolean lookup = isLookup(l);
+            Set<String> dep = lookup ? dependentColumns(l) : null;
+            long changed = refs.stream().filter(e -> lookup ? e.kind() == Kind.DIFF && dependentChanged(l, e) : e.hasIssue()).count();
+            long changedAny = refs.stream().filter(Entry::hasIssue).count();
             s.put("changedReferencing", changed);
-            s.put("samples", refs.stream().limit(MAX_SAMPLES).map(e -> Map.of("key", e.keyValues(), "status", e.kind().name())).toList());
+            s.put("changedReferencingAny", changedAny);
+            s.put("dependentColumns", dep == null ? List.of() : new ArrayList<>(dep));
+            s.put("samples", refs.stream().limit(MAX_SAMPLES).map(e -> Map.of("key", e.keyValues(), "status", e.kind().name(),
+                    "dependentChanged", lookup && e.kind() == Kind.DIFF && dependentChanged(l, e))).toList());
             boolean rowChanged = row.kind() == Kind.DIFF;
             long total = ((Number) s.get("rowsA")).longValue() + ((Number) s.get("rowsB")).longValue();
-            if (rowChanged && total > 0 && changed == 0)
-                s.put("warning", "This " + feedName(feed) + " changed but none of the " + feedName(l.from)
-                        + " rows that use it changed. They may not have been recalculated in the test run.");
+            if (lookup && rowChanged && total > 0 && changed == 0) {
+                if (ownChange == null) {
+                    Trace t = trace(feed, row, new HashSet<>(Set.of(feed)), 0);
+                    ownChange = t.chains().isEmpty() || !ownInputs(feed, row, t.driving()).isEmpty();
+                    if (!t.chains().isEmpty()) upstream = bucketLabel(t.chains());
+                }
+                String depTxt = dep == null || dep.isEmpty() ? "" : " (" + String.join(", ", dep) + ")";
+                String users = feedName(l.from) + " rows";
+                if (ownChange) {
+                    s.put("warningLevel", "STALE");
+                    s.put("warning", "This " + feedName(feed) + " changed its own values but none of the " + users
+                            + " that use it changed their dependent columns" + depTxt + ". They may not have been recalculated"
+                            + " in the test run, or the change had no effect on them (caps / floors): check whether this is expected.");
+                } else {
+                    s.put("warningLevel", "CHECK");
+                    s.put("warning", "This " + feedName(feed) + " changed only because of upstream reference data"
+                            + (upstream == null ? "" : " (" + upstream + ")") + ", and none of the " + users
+                            + " that use it changed their dependent columns" + depTxt
+                            + ". Usually expected when values are capped or floored: check whether this is expected.");
+                }
+                s.put("warningId", "STALE:" + l.id);
+                if (review != null) {
+                    ReviewEvent w = review.warning(feed, row.key(), "STALE:" + l.id);
+                    if (w != null) s.put("warningReview", new ReviewSnapshot.Effective(w.status, "WARNING", w).json());
+                    s.put("warningDismissed", w != null && ("EXPECTED".equals(w.status) || "EXPLAINED".equals(w.status)));
+                }
+            }
             out.add(s);
         }
         return out;

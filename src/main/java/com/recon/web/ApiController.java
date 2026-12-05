@@ -359,7 +359,7 @@ public class ApiController {
     public List<Map<String, Object>> impact(@PathVariable String id, @RequestParam String feed,
                                             @RequestParam(defaultValue = "200") int limit) {
         ReconJob job = jobs.done(id);
-        return new ReconGraph(job).impact(feedOrFirst(job, feed), limit);
+        return new ReconGraph(job, review.snapshot(job.id)).impact(feedOrFirst(job, feed), limit);
     }
 
     @GetMapping("/jobs/{id}/export")

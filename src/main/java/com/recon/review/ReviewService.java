@@ -201,13 +201,17 @@ public class ReviewService implements JobService.JobListener {
     private static ReviewEvent.Target normalise(ReviewEvent.Target t) {
         if (t.type == null) t.type = t.driver != null ? "DRIVER" : t.key != null ? "ROW" : "FEED";
         t.type = t.type.trim().toUpperCase(Locale.ROOT);
-        if (!List.of("ROW", "CAUSE", "DRIVER", "FEED").contains(t.type))
-            throw new IllegalArgumentException("target type must be ROW, CAUSE, DRIVER or FEED");
+        if (!List.of("ROW", "CAUSE", "DRIVER", "FEED", "WARNING").contains(t.type))
+            throw new IllegalArgumentException("target type must be ROW, CAUSE, DRIVER, FEED or WARNING");
         if (t.feed == null || t.feed.isBlank()) throw new IllegalArgumentException("feed is required");
         switch (t.type) {
             case "ROW", "CAUSE" -> {
                 if (t.key == null || t.key.isEmpty()) throw new IllegalArgumentException(t.type + " annotation needs key (rawKey)");
                 t.driver = null;
+            }
+            case "WARNING" -> {
+                if (t.key == null || t.key.isEmpty() || t.driver == null || !t.driver.startsWith("STALE:"))
+                    throw new IllegalArgumentException("WARNING annotation needs key (rawKey of the reference row) and driver (warningId, e.g. STALE:trades__collateral)");
             }
             case "DRIVER" -> {
                 if (t.driver == null || t.driver.isBlank()) throw new IllegalArgumentException("DRIVER annotation needs driver (driverId from /explain)");
@@ -220,7 +224,7 @@ public class ReviewService implements JobService.JobListener {
 
     private static void check(ReconJob job, ReviewEvent.Target t) {
         if (job.setup.feed(t.feed) == null) throw new NoSuchElementException("No feed " + t.feed + " in this reconciliation");
-        if (t.type.equals("ROW") || t.type.equals("CAUSE")) {
+        if (t.type.equals("ROW") || t.type.equals("CAUSE") || t.type.equals("WARNING")) {
             DiffResult r = job.result(t.feed);
             ResultIndex ix = job.index(t.feed);
             if (ix.byKey(t.key) == null) {
@@ -277,15 +281,12 @@ public class ReviewService implements JobService.JobListener {
         ReviewSnapshot.Counter c = new ReviewSnapshot.Counter();
         Map<String, BigDecimal> un = new LinkedHashMap<>();
         for (Entry e : rows) {
-            ReviewSnapshot.Effective ef = g.effective(feed, e);
-            c.add(ef);
-            if (ef == null || !ef.explained())
-                for (int ci = 0; ci < r.compareColumns.size(); ci++) if (r.hasTotal(ci)) {   // summable columns (rollup SUM)
-                    String col = r.compareColumns.get(ci);
-                    BigDecimal d = ix.delta(e, col);
-                    if (d != null && d.signum() != 0) un.merge(col, d, BigDecimal::add);
-                }
+            // same definition as /explain's reconciliation: the change minus what reviewed rows below explain
+            ReconGraph.RowReview rr = g.rowReview(feed, e);
+            c.add(rr.effective());
+            rr.unexplained().forEach((col, d) -> un.merge(col, d, BigDecimal::add));
         }
+        un.values().removeIf(v -> v.signum() == 0);
         Map<String, Object> m = c.json();
         Map<String, String> ud = new LinkedHashMap<>();
         un.forEach((k, v) -> ud.put(k, com.recon.engine.CellComparer.plain(v)));

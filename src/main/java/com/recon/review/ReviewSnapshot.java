@@ -29,13 +29,24 @@ public final class ReviewSnapshot {
     }
 
     /** How a row is explained by /explain: its driver id and the ids ("feed/displayKey") of its root-cause rows. */
-    public record DriverInfo(String driverId, List<String> rootIds) {}
+    public record DriverInfo(String driverId, List<String> rootIds, String selfId, List<String> ownInputs, Set<String> derived) {
+        public DriverInfo(String driverId, List<String> rootIds) { this(driverId, rootIds, null, null, null); }
+
+        /** A row that changed because of reference rows (rootIds) AND its own input columns (ownInputs). */
+        public static DriverInfo mixed(String driverId, List<String> refRoots, String selfId, List<String> ownInputs, Set<String> derived) {
+            return new DriverInfo(driverId, refRoots, selfId, ownInputs, derived);
+        }
+
+        public boolean isMixed() { return ownInputs != null; }
+    }
 
     private final List<ReviewEvent> events;
     private final Map<String, Map<String, ReviewEvent>> rows = new HashMap<>();
     private final Map<String, ReviewEvent> feeds = new HashMap<>();
     private final Map<String, Map<String, ReviewEvent>> drivers = new HashMap<>();
     private final Map<String, ReviewEvent> causes = new HashMap<>();
+    /** Reviews of stale-data warnings: feed + key + warning id (driver field, e.g. STALE:trades__collateral). */
+    private final Map<String, ReviewEvent> warnings = new HashMap<>();
     private ReviewEvent signoff;
 
     public ReviewSnapshot(List<ReviewEvent> events) {
@@ -48,6 +59,7 @@ public final class ReviewSnapshot {
                 case "FEED" -> feeds.put(e.target.feed, e);
                 case "DRIVER" -> drivers.computeIfAbsent(e.target.feed, k -> new HashMap<>()).put(e.target.driver, e);
                 case "CAUSE" -> causes.put(causeId(e.target.feed, e.target.key), e);
+                case "WARNING" -> warnings.put(e.target.feed + "\u0000" + e.target.key + "\u0000" + e.target.driver, e);
                 default -> { }
             }
         }
@@ -83,6 +95,11 @@ public final class ReviewSnapshot {
 
     public ReviewEvent cause(String causeId) { return causes.get(causeId); }
 
+    /** Latest review of a stale-data warning on a reference row (null if none). */
+    public ReviewEvent warning(String feed, String key, String warningId) {
+        return warnings.get(feed + "\u0000" + key + "\u0000" + warningId);
+    }
+
     /**
      * Combined CAUSE annotation over a set of root causes: applies only when every root is annotated;
      * a DEFECT or OPEN root wins over EXPLAINED / EXPECTED. Null otherwise.
@@ -104,6 +121,12 @@ public final class ReviewSnapshot {
 
     /** Effective status of a row: ROW annotation, else its DRIVER, else its CAUSEs, else the FEED. Null if none. */
     public Effective effective(String feed, String key, Supplier<DriverInfo> driver) {
+        Effective own = effectiveOwn(feed, key, driver);
+        return own != null ? own : feedEffective(feed);
+    }
+
+    /** ROW annotation, else DRIVER, else CAUSEs (without the FEED fallback). Null if none. */
+    public Effective effectiveOwn(String feed, String key, Supplier<DriverInfo> driver) {
         ReviewEvent r = row(feed, key);
         if (r != null) return new Effective(r.status, "ROW", r);
         if (needsDrivers() && driver != null) {
@@ -111,13 +134,44 @@ public final class ReviewSnapshot {
             if (d != null) {
                 ReviewEvent dr = driver(feed, d.driverId());
                 if (dr != null) return new Effective(dr.status, "DRIVER", dr);
+                if (d.isMixed()) return mixed(feed, d);
                 Effective c = causes(d.rootIds());
                 if (c != null) return c;
             }
         }
+        return null;
+    }
+
+    /**
+     * A MIXED row is explained by its parts: every reference root has a CAUSE review AND its own change is reviewed,
+     * either as a CAUSE on the row itself or by a DRIVER review of an own-change bucket with the same own input columns
+     * (e.g. OWN:risk_weight_pct,rwa covers own input risk_weight_pct when rwa is derived). The worse status wins.
+     */
+    private Effective mixed(String feed, DriverInfo d) {
+        Effective ref = causes(d.rootIds());
+        if (ref == null) return null;
+        ReviewEvent own = d.selfId() == null ? null : causes.get(d.selfId());
+        if (own == null) {
+            Map<String, ReviewEvent> m = drivers.get(feed);
+            Set<String> want = new HashSet<>(d.ownInputs());
+            if (m != null) for (Map.Entry<String, ReviewEvent> x : m.entrySet()) {
+                if (!x.getKey().startsWith("OWN:")) continue;
+                Set<String> cols = new HashSet<>(Arrays.asList(x.getKey().substring(4).split(",")));
+                if (d.derived() != null) cols.removeAll(d.derived());
+                if (cols.equals(want) && (own == null || x.getValue().at.compareTo(own.at) > 0)) own = x.getValue();
+            }
+        }
+        if (own == null) return null;
+        return rank(own.status) > rank(ref.status()) ? new Effective(own.status, "CAUSE", own) : ref;
+    }
+
+    /** The FEED annotation of a feed as an effective status (null if none). */
+    public Effective feedEffective(String feed) {
         ReviewEvent f = feeds.get(feed);
         return f == null ? null : new Effective(f.status, "FEED", f);
     }
+
+    static int severity(String s) { return rank(s); }
 
     /** Counts by effective status over rows with issues. */
     public static final class Counter {

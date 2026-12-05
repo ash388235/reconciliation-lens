@@ -44,6 +44,10 @@ public class ReconJob {
     @JsonIgnore
     final transient Map<String, Map<String, List<String[]>>> sourceCache = new ConcurrentHashMap<>();
 
+    /** Derived attribution settings (inferred dependent / derived columns), keyed by link / feed and result identity. */
+    @JsonIgnore
+    final transient Map<String, Object> attributionCache = new ConcurrentHashMap<>();
+
     public interface ResultLoader { DiffResult load(ReconJob job, String feedId); }
 
     public interface OnDemand { boolean ensure(ReconJob job, String feedId, List<String> columns, Collection<String> values); }

@@ -106,8 +106,8 @@ class ReviewTemplateAuditTest {
 
         Map<String, Object> trades = n2.review().counts(j2, "trades", ResultViews.Scope.ALL);
         assertEquals(39L, trades.get("rowsWithIssues"));
-        assertEquals(13L, trades.get("EXPECTED"));
-        assertEquals(11L, trades.get("EXPLAINED"), "10 trades via SEC0005 + TRD0000060");
+        assertEquals(16L, trades.get("EXPECTED"), "16 trades whose only own change is the risk weight");
+        assertEquals(9L, trades.get("EXPLAINED"), "7 trades via SEC0005 + TRD0000136 (mixed: SEC0005 and risk weight) + TRD0000060");
         long after = ((Number) n2.review().jobReview(j2).get("unexplained")).longValue();
         assertTrue(after < before);
 
@@ -116,13 +116,22 @@ class ReviewTemplateAuditTest {
         ResultIndex ix = j2.index("trades");
         assertEquals("ROW", g.effective("trades", ix.byKey("TRD0000060")).via());
         assertEquals("CAUSE", g.effective("trades", ix.byKey("TRD0000136")).via());
+        assertEquals("EXPLAINED", g.effective("trades", ix.byKey("TRD0000136")).status(), "mixed: worse of EXPECTED and EXPLAINED");
 
-        // explain: drivers with annotation, reviewed delta of P003 = RW bucket + SEC0005 bucket
+        // explain: every changed trade of P003 is reviewed, so P003 is explained via its children and nothing is left
         Map<String, Object> ex = g.explain("portfolio", "P003", "rwa");
         @SuppressWarnings("unchecked") Map<String, Object> link = ((List<Map<String, Object>>) ex.get("links")).get(0);
         @SuppressWarnings("unchecked") Map<String, Object> rec = (Map<String, Object>) link.get("reconciliation");
-        assertEquals("980552.57", rec.get("reviewedDelta"));
-        assertEquals("52500.01", rec.get("unreviewedDelta"));
+        assertEquals("1033052.58", rec.get("reviewedDelta"));
+        assertEquals("0", rec.get("unreviewedDelta"));
+        assertEquals("CHILDREN", g.effective("portfolio", j2.index("portfolio").byKey("P003")).via());
+        // same number in the summary review (review bar) as in the explain box
+        Map<String, Object> pc = n2.review().counts(j2, "portfolio", ResultViews.Scope.ALL);
+        @SuppressWarnings("unchecked") Map<String, String> ud = (Map<String, String>) pc.get("unexplainedDeltas");
+        Map<String, Object> whole = g.explain("portfolio", null, "rwa");
+        @SuppressWarnings("unchecked") Map<String, Object> wrec = (Map<String, Object>) ((List<Map<String, Object>>) whole.get("links")).get(0).get("reconciliation");
+        assertEquals(0, new java.math.BigDecimal(ud.get("rwa")).compareTo(new java.math.BigDecimal((String) wrec.get("unreviewedDelta"))),
+                ud + " vs " + wrec);
 
         // audit trail has submit, finish and the annotations
         List<Map<String, Object>> ev = n2.audit().read(job.id, null, 100);
@@ -191,7 +200,7 @@ class ReviewTemplateAuditTest {
         // ... marks the same driver EXPECTED automatically in the next run
         ReconJob next = await(n.jobs(), CurrentUser.as("alice", () -> n.templates().run("Basel RWA", new TemplateService.RunRequest())).id);
         Map<String, Object> c = n.review().counts(next, "trades", ResultViews.Scope.ALL);
-        assertEquals(13L, c.get("EXPECTED"));
+        assertEquals(16L, c.get("EXPECTED"));
         ReviewEvent auto = n.review().annotations(next.id, "trades", null, "DRIVER", true).get(0);
         assertEquals(rules.get(0).id, auto.ruleId);
         assertFalse(n.audit().read(next.id, "RULE_APPLIED", 5).isEmpty());

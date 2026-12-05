@@ -19,7 +19,10 @@ public final class ResultIndex {
         public String key() { return ResultViews.groupKey(keyValues()); }
         public String groupA(int gi) { return d != null ? d.groupsA()[gi] : kind == Kind.ONLY_A ? s.groups()[gi] : null; }
         public String groupB(int gi) { return d != null ? d.groupsB()[gi] : kind == Kind.ONLY_B ? s.groups()[gi] : null; }
-        public boolean hasIssue() { return kind != Kind.EQUAL; }
+        /** Unique-key mode and the key had more than one row on a side (only the first row was compared). */
+        public boolean duplicate() { return d != null ? d.duplicate() : s != null && s.duplicate(); }
+        /** A difference, a one-sided row, or a duplicate key (an equal row with a duplicate key is still an issue). */
+        public boolean hasIssue() { return kind != Kind.EQUAL || duplicate(); }
     }
 
     private final DiffResult r;

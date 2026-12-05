@@ -32,8 +32,12 @@ public class DemoData {
         s.feeds.add(feed("collateral", collateralFeed(), "collateral_baseline.csv", "collateral_testrun.csv"));
         s.feeds.add(feed("securities", securitiesFeed(), "securities_baseline.tsv", "securities_testrun.tsv"));
         s.links.add(link("portfolio", "trades", "portfolio_id", "portfolio_id", "Trades in portfolio"));
-        s.links.add(link("trades", "collateral", "collateral_id", "collateral_id", "Collateral used by trade"));
-        s.links.add(link("collateral", "securities", "security_id", "security_id", "Security held as collateral"));
+        ReconSetup.Link tc = link("trades", "collateral", "collateral_id", "collateral_id", "Collateral used by trade");
+        tc.dependentColumns = new ArrayList<>(List.of("collateral_value"));     // what of a trade depends on its collateral
+        s.links.add(tc);
+        ReconSetup.Link cs = link("collateral", "securities", "security_id", "security_id", "Security held as collateral");
+        cs.dependentColumns = new ArrayList<>(List.of("market_value", "adjusted_value"));
+        s.links.add(cs);
         return s;
     }
 

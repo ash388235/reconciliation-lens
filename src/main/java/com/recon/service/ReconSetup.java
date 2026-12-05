@@ -38,6 +38,13 @@ public class ReconSetup {
          * requested values), and the partial result grows as more is requested. For big linked / reference feeds.
          */
         public boolean onDemand;
+        /**
+         * Optional: columns of this feed computed from other columns of the same row (e.g. ead, rwa from
+         * collateral_value and risk_weight_pct). A row whose only changes besides a reference-driven column are these is
+         * explained by the reference; any other changed column is an own (input) change. Null = inferred (see
+         * docs/USER_GUIDE.md, "How causes are attributed").
+         */
+        public List<String> derivedColumns;
     }
 
     public static class Link {
@@ -48,6 +55,13 @@ public class ReconSetup {
         public List<String> toColumns = new ArrayList<>();
         /** Optional label shown in the UI, e.g. "trades in portfolio" or "collateral used". */
         public String label;
+        /**
+         * Optional, for reference (lookup) links: the columns of the FROM feed whose values depend on the referenced
+         * row, e.g. trades -> collateral: [collateral_value]; collateral -> securities: [market_value, adjusted_value].
+         * A referencing row counts as changed by the reference only when one of these changed. Null or empty = inferred
+         * from the data (columns that change almost only in rows whose referenced row changed).
+         */
+        public List<String> dependentColumns;
     }
 
     // ---- legacy two-level shape (still accepted by the API) ----

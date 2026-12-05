@@ -175,15 +175,15 @@ class ApiGapsTest {
     @Test
     @SuppressWarnings("unchecked")
     void annotateShowsOnRowsDriversAndAudit() throws Exception {
-        post("/api/jobs/" + job + "/annotations", "{\"type\":\"CAUSE\",\"feed\":\"collateral\",\"key\":\"COL0021\",\"status\":\"DEFECT\",\"comment\":\"stale haircut\",\"ticket\":\"RISK-7\"}", "bob");
-        Map<String, Object> rows = get("/api/jobs/" + job + "/rows?feed=trades&tab=issues&link=trades__collateral&group=COL0021");
+        post("/api/jobs/" + job + "/annotations", "{\"type\":\"CAUSE\",\"feed\":\"collateral\",\"key\":\"COL0013\",\"status\":\"DEFECT\",\"comment\":\"should stay eligible\",\"ticket\":\"RISK-7\"}", "bob");
+        Map<String, Object> rows = get("/api/jobs/" + job + "/rows?feed=trades&tab=issues&link=trades__collateral&group=COL0013");
         Map<String, Object> a = (Map<String, Object>) ((List<Map<String, Object>>) rows.get("rows")).get(0).get("annotation");
         assertEquals("DEFECT", a.get("status"));
         assertEquals("CAUSE", a.get("via"));
         assertEquals("bob", a.get("author"));
-        Map<String, Object> ex = get("/api/jobs/" + job + "/explain?feed=portfolio&key=P003");
+        Map<String, Object> ex = get("/api/jobs/" + job + "/explain?feed=portfolio&key=P001");
         List<Map<String, Object>> drivers = (List<Map<String, Object>>) ((List<Map<String, Object>>) ex.get("links")).get(0).get("drivers");
-        Map<String, Object> d = drivers.stream().filter(x -> "REF:collateral/COL0021".equals(x.get("driverId"))).findFirst().orElseThrow();
+        Map<String, Object> d = drivers.stream().filter(x -> "REF:collateral/COL0013".equals(x.get("driverId"))).findFirst().orElseThrow();
         assertEquals("DEFECT", ((Map<String, Object>) d.get("annotation")).get("status"));
         Map<String, Object> list = get("/api/jobs/" + job + "/annotations?feed=collateral");
         assertEquals(1, ((List<?>) list.get("annotations")).size());
