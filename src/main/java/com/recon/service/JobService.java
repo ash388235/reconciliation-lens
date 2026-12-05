@@ -83,13 +83,29 @@ public class JobService {
     private final Map<String, ReconJob> known = new ConcurrentHashMap<>();
     /** Jobs with results loaded, least recently used first. */
     private final LinkedHashMap<String, ReconJob> loaded = new LinkedHashMap<>(16, 0.75f, true);
-    private final ExecutorService pool = Executors.newFixedThreadPool(2);
+    private final ExecutorService pool;
+    private final int maxConcurrent;
+    /** Queued / running jobs of this node, to cancel them. */
+    private final Map<String, Future<?>> futures = new ConcurrentHashMap<>();
+    /** This process holds the work-dir lock: it is the only server using the work dir, so its tmp is ours alone. */
+    private final boolean ownsWorkDir;
+    private final boolean cliMode;
+    private final Instant startedAt = Instant.now();
     private final ScheduledExecutorService timer = Executors.newSingleThreadScheduledExecutor(r -> {
         Thread t = new Thread(r, "recon-housekeeping");
         t.setDaemon(true);
         return t;
     });
 
+    /** Without the concurrency / node settings (tests): 2 concurrent jobs, derived node id, server mode. */
+    public JobService(DiffRunner runner, UploadStore uploads, SourceResolver sources, JobRepository repo, String workDir,
+                      long partitionMb, int threads, int maxDetail, int maxEqual, double detailFraction, int maxJobs,
+                      int cacheSize, double cacheMemoryFraction, int listLimit, String sourceIndex, long staleSeconds, int retentionDays) {
+        this(runner, uploads, sources, repo, workDir, partitionMb, threads, maxDetail, maxEqual, detailFraction, maxJobs, cacheSize,
+                cacheMemoryFraction, listLimit, sourceIndex, staleSeconds, retentionDays, 2, "", false);
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired
     public JobService(DiffRunner runner, UploadStore uploads, SourceResolver sources, JobRepository repo,
                       @Value("${recon.work-dir}") String workDir,
                       @Value("${recon.engine.partition-target-mb:32}") long partitionMb,
@@ -103,7 +119,10 @@ public class JobService {
                       @Value("${recon.job-list-limit:500}") int listLimit,
                       @Value("${recon.source-index:partitions}") String sourceIndex,
                       @Value("${recon.job-stale-seconds:120}") long staleSeconds,
-                      @Value("${recon.result-retention-days:0}") int retentionDays) {
+                      @Value("${recon.result-retention-days:0}") int retentionDays,
+                      @Value("${recon.max-concurrent-jobs:2}") int maxConcurrent,
+                      @Value("${recon.node-id:}") String nodeId,
+                      @Value("${recon.cli:false}") boolean cliMode) {
         this.runner = runner;
         this.uploads = uploads;
         this.sources = sources;
@@ -120,11 +139,74 @@ public class JobService {
         this.keepSourceIndex = !"none".equalsIgnoreCase(sourceIndex);
         this.staleAfter = Duration.ofSeconds(Math.max(30, staleSeconds));
         this.retentionDays = retentionDays;
-        this.node = nodeName();
+        this.maxConcurrent = Math.max(1, maxConcurrent);
+        this.pool = Executors.newFixedThreadPool(this.maxConcurrent, r -> {
+            Thread t = new Thread(r, "recon-job");
+            t.setDaemon(true);
+            return t;
+        });
+        this.cliMode = cliMode;
+        Path root = Path.of(workDir).toAbsolutePath();
+        this.ownsWorkDir = lockWorkDir(root);
+        // a stable node id (same work dir and host = same node after a restart), so jobs this node left QUEUED /
+        // RUNNING are recognised as its own at startup; a second process on the same work dir gets a random one
+        this.node = nodeId != null && !nodeId.isBlank() ? nodeId.trim() : ownsWorkDir ? stableNodeName(root) : nodeName();
+        if (ownsWorkDir && !cliMode) cleanScratch();
         long beat = Math.max(5, staleAfter.toSeconds() / 4);
         timer.scheduleAtFixedRate(this::heartbeat, beat, beat, TimeUnit.SECONDS);
         if (retentionDays > 0) timer.scheduleAtFixedRate(this::sweep, 1, 24 * 60, TimeUnit.MINUTES);
     }
+
+    /** Holds an exclusive lock on <work-dir>/node.lock for the life of the process; false if another process has it. */
+    private static boolean lockWorkDir(Path root) {
+        try {
+            java.nio.file.Files.createDirectories(root);
+            java.nio.channels.FileChannel ch = java.nio.channels.FileChannel.open(root.resolve("node.lock"),
+                    java.nio.file.StandardOpenOption.CREATE, java.nio.file.StandardOpenOption.WRITE);
+            java.nio.channels.FileLock lock = ch.tryLock();
+            if (lock == null) { ch.close(); return false; }
+            WORK_DIR_LOCKS.add(lock);                       // keep it (and its channel) alive until the JVM exits
+            return true;
+        } catch (Exception e) {
+            log.debug("Could not lock work dir {}", root, e);
+            return false;
+        }
+    }
+
+    private static final List<java.nio.channels.FileLock> WORK_DIR_LOCKS = new CopyOnWriteArrayList<>();
+
+    private static String stableNodeName(Path root) {
+        String h;
+        try { h = InetAddress.getLocalHost().getHostName(); } catch (Exception e) { h = "node"; }
+        return h + "-" + String.format("%08x", root.toString().hashCode());
+    }
+
+    /** Partition scratch left behind by runs that died with the previous process (only when this process owns the work dir). */
+    private void cleanScratch() {
+        if (!java.nio.file.Files.isDirectory(workDir)) return;
+        try (var list = java.nio.file.Files.list(workDir)) {
+            for (Path p : list.toList()) {
+                try {
+                    deleteTree(p);
+                    log.info("Removed orphan scratch {}", p);
+                } catch (IOException e) {
+                    log.warn("Could not remove orphan scratch {}", p, e);
+                }
+            }
+        } catch (IOException e) {
+            log.warn("Could not list {}", workDir, e);
+        }
+    }
+
+    private static void deleteTree(Path p) throws IOException {
+        if (java.nio.file.Files.isDirectory(p, java.nio.file.LinkOption.NOFOLLOW_LINKS))
+            try (var s = java.nio.file.Files.list(p)) { for (Path c : s.toList()) deleteTree(c); }
+        java.nio.file.Files.deleteIfExists(p);
+    }
+
+    public String node() { return node; }
+
+    public int maxConcurrentJobs() { return maxConcurrent; }
 
     private static String nodeName() {
         String h;
@@ -138,10 +220,14 @@ public class JobService {
     public ReconJob submit(ReconSetup setup) { return submit(setup, "anonymous"); }
 
     /** Start a reconciliation; user is recorded as runBy (audit trail, four-eyes sign-off). */
-    public ReconJob submit(ReconSetup setup, String user) {
+    public ReconJob submit(ReconSetup setup, String user) { return submit(setup, user, List.of()); }
+
+    /** identities: every name behind the run (CLI: --user, OS user, CI user); four-eyes treats each as the runner. */
+    public ReconJob submit(ReconSetup setup, String user, List<String> identities) {
         validate(setup);
         ReconJob job = new ReconJob(UUID.randomUUID().toString().substring(0, 8), setup);
         job.runBy = user == null || user.isBlank() ? "anonymous" : user;
+        if (identities != null) job.runIdentities.addAll(identities);
         job.appVersion = AppVersion.version();
         job.onDemand = this::ensureOnDemand;
         for (ReconSetup.Feed f : setup.feeds) {
@@ -155,8 +241,68 @@ public class JobService {
             try { l.submitted(job); } catch (RuntimeException e) { log.warn("Job listener failed", e); }
         }
         if (meters != null) meters.counter("recon.jobs.submitted").increment();
-        pool.submit(() -> execute(job));
+        enqueue(job);
         return job;
+    }
+
+    private void enqueue(ReconJob job) {
+        futures.put(job.id, pool.submit(() -> {
+            try { execute(job); } finally { futures.remove(job.id); }
+        }));
+    }
+
+    /** Run the setup of a finished, failed or cancelled job again as a new job. */
+    public ReconJob rerun(String id, String user) {
+        ReconJob old = get(id);
+        if (!old.terminal()) throw new IllegalStateException("Reconciliation " + id + " is still " + old.status);
+        ReconSetup copy = repo.copySetup(old.setup);
+        return submit(copy, user);
+    }
+
+    /**
+     * Cancel a queued or running job (who: the user; mayCancelAny: ADMIN, else only own jobs). A queued job is removed
+     * from the queue; a running one is interrupted and stops at its next step. Both end as CANCELLED.
+     */
+    public ReconJob cancel(String id, String who, boolean mayCancelAny) {
+        ReconJob j = running.get(id);
+        if (j == null) {
+            ReconJob other = get(id);
+            if (other.terminal()) throw new IllegalStateException("Reconciliation " + id + " is already " + other.status);
+            throw new IllegalStateException("Reconciliation " + id + " runs on another server (" + repo.node(id) + "); cancel it there");
+        }
+        if (!mayCancelAny && !j.ranBy(who))
+            throw new com.recon.security.ForbiddenException("Only the user who started reconciliation " + id + " (" + j.runBy + ") or an ADMIN can cancel it");
+        if (j.terminal() || finalizing.contains(id)) throw new IllegalStateException("Reconciliation " + id + " is already " + j.status);
+        j.cancelRequested = true;
+        j.cancelledBy = who;
+        Future<?> f = futures.get(id);
+        boolean neverStarted = j.status == ReconJob.Status.QUEUED && f != null && f.cancel(false);
+        if (neverStarted) {
+            futures.remove(id);
+            finishCancelled(j);
+        } else if (f != null) {
+            f.cancel(true);                                  // interrupts the diff; execute() records CANCELLED
+        }
+        return j;
+    }
+
+    private void finishCancelled(ReconJob job) {
+        job.error = "Cancelled by " + job.cancelledBy;
+        job.progress(job.error);
+        job.finished = Instant.now();
+        try {
+            finalizing.add(job.id);
+            repo.saveMeta(job, node, ReconJob.Status.CANCELLED);
+        } catch (Exception e) {
+            log.warn("Could not save cancelled reconciliation {}", job.id, e);
+        } finally {
+            job.status = ReconJob.Status.CANCELLED;
+            running.remove(job.id);
+            finalizing.remove(job.id);
+        }
+        for (JobListener l : listeners) {
+            try { l.finished(job); } catch (RuntimeException e) { log.warn("Job listener failed for {}", job.id, e); }
+        }
     }
 
     private void validate(ReconSetup s) {
@@ -211,6 +357,7 @@ public class JobService {
     }
 
     private void execute(ReconJob job) {
+        if (job.cancelRequested) { finishCancelled(job); return; }
         job.status = ReconJob.Status.RUNNING;
         job.started = Instant.now();
         ReconSetup s = job.setup;
@@ -219,6 +366,7 @@ public class JobService {
         try {
             int i = 0;
             for (ReconSetup.Feed f : s.feeds) {
+                checkCancel(job);
                 String label = "Feed " + (++i) + "/" + s.feeds.size() + " (" + f.config.name + ")";
                 ReconJob.FeedState fs = job.feedState(f.id);
                 job.progress(label + ": reading sources");
@@ -238,7 +386,8 @@ public class JobService {
                     job.progress(label + ": starting");
                     if (keepSourceIndex) r.partitionSink = repo.partitionSink(job.id, f.id);
                 }
-                DiffResult res = runner.run(r, m -> job.progress(label + ": " + m));
+                DiffResult res = runner.run(r, m -> { checkCancel(job); job.progress(label + ": " + m); });
+                checkCancel(job);
                 job.setResult(f.id, res);
                 fs.status = f.onDemand ? "ON_DEMAND" : res.status();
                 fs.partitions = res.partitions;
@@ -255,10 +404,17 @@ public class JobService {
             outcome = ReconJob.Status.DONE;
             job.progress("Done");
         } catch (Throwable e) {
-            log.warn("Reconciliation {} failed", job.id, e);
-            job.error = e.getMessage() == null ? e.toString() : e.getMessage();
-            outcome = ReconJob.Status.FAILED;
-            job.progress("Failed: " + job.error);
+            if (job.cancelRequested) {
+                Thread.interrupted();                        // clear the interrupt of the cancel before saving
+                job.error = "Cancelled by " + job.cancelledBy;
+                outcome = ReconJob.Status.CANCELLED;
+                job.progress(job.error);
+            } else {
+                log.warn("Reconciliation {} failed", job.id, e);
+                job.error = e.getMessage() == null ? e.toString() : e.getMessage();
+                outcome = ReconJob.Status.FAILED;
+                job.progress("Failed: " + job.error);
+            }
         } finally {
             job.finished = Instant.now();
         }
@@ -287,6 +443,10 @@ public class JobService {
         for (JobListener l : listeners) {
             try { l.finished(job); } catch (RuntimeException e) { log.warn("Job listener failed for {}", job.id, e); }
         }
+    }
+
+    private static void checkCancel(ReconJob job) {
+        if (job.cancelRequested) throw new CancellationException("Cancelled by " + job.cancelledBy);
     }
 
     private Future<?> fingerprint(ReconJob.SourceInfo info, Path p) {
@@ -417,9 +577,7 @@ public class JobService {
         return j;
     }
 
-    private static boolean terminal(ReconJob j) {
-        return j.status == ReconJob.Status.DONE || j.status == ReconJob.Status.FAILED;
-    }
+    private static boolean terminal(ReconJob j) { return j.terminal(); }
 
     private ReconJob loadFromStore(String id) {
         if (!com.recon.store.ResultStore.SAFE_ID.matcher(id).matches()) return null;
@@ -427,10 +585,10 @@ public class JobService {
             ReconJob j = repo.load(id);
             if (j == null) return null;
             j.onDemand = this::ensureOnDemand;
-            if (!terminal(j) && repo.heartbeat(id).isBefore(Instant.now().minus(staleAfter))) {
-                j.status = ReconJob.Status.FAILED;
-                j.error = "Interrupted: the server running this reconciliation stopped (last heartbeat " + repo.heartbeat(id) + "). Run it again.";
-                j.message = j.error;
+            if (!terminal(j) && !running.containsKey(id) && repo.heartbeat(id).isBefore(Instant.now().minus(staleAfter))) {
+                // the node running it died: record it as failed (once), so it never shows RUNNING / QUEUED forever
+                markInterrupted(j, "Interrupted: the server running this reconciliation stopped (last heartbeat "
+                        + repo.heartbeat(id) + ") — run again");
             }
             if (terminal(j)) known.put(id, j);
             return j;
@@ -497,6 +655,108 @@ public class JobService {
         known.remove(id);
         synchronized (loaded) { loaded.remove(id); }
         repo.delete(id);
+    }
+
+    // ------------------------------------------------------------------ restart recovery
+    public static final String INTERRUPTED = "Interrupted (server restarted) — run again";
+
+    /** Persist a job that will never finish as FAILED, with the reason. */
+    private void markInterrupted(ReconJob j, String why) {
+        j.status = ReconJob.Status.FAILED;
+        j.error = why;
+        j.progress(why);
+        if (j.finished == null) j.finished = Instant.now();
+        try {
+            repo.saveMeta(j, node, ReconJob.Status.FAILED);
+        } catch (Exception e) {
+            log.warn("Could not record interrupted reconciliation {}", j.id, e);
+        }
+        for (JobListener l : listeners) {
+            try { l.finished(j); } catch (RuntimeException e) { log.warn("Job listener failed for {}", j.id, e); }
+        }
+    }
+
+    @org.springframework.context.event.EventListener(org.springframework.boot.context.event.ApplicationReadyEvent.class)
+    public void onReady() {
+        if (cliMode) return;               // a CLI run must not adopt (and then abandon) other jobs
+        recover();
+    }
+
+    /**
+     * Startup: jobs left QUEUED / RUNNING by this node before it restarted (or by any node whose heartbeat is stale).
+     * A QUEUED job never started: it is queued again when its inputs are still there. A RUNNING job is marked FAILED
+     * ("Interrupted (server restarted) — run again"); the UI offers Run again. Returns {requeued, failed}.
+     */
+    public int[] recover() {
+        int requeued = 0, failed = 0;
+        List<String> ids;
+        try { ids = repo.jobIds(); } catch (IOException e) { log.warn("Recovery: could not list jobs", e); return new int[]{0, 0}; }
+        for (String id : ids) {
+            if (running.containsKey(id)) continue;
+            ReconJob j;
+            try { j = repo.load(id); } catch (Exception e) { log.debug("Recovery: skipping {}", id, e); continue; }
+            if (j == null || j.terminal()) continue;
+            boolean mine = node.equals(repo.node(id));
+            boolean stale = repo.heartbeat(id).isBefore(Instant.now().minus(staleAfter));
+            if (!mine && !stale) continue;                   // another live server runs it
+            if (j.status == ReconJob.Status.QUEUED && inputsAvailable(j) && claim(j, mine)) {
+                ReconJob q = new ReconJob(j.id, j.setup);
+                q.created = j.created;
+                q.runBy = j.runBy;
+                q.runIdentities.addAll(j.runIdentities);
+                q.appVersion = AppVersion.version();
+                q.onDemand = this::ensureOnDemand;
+                for (ReconSetup.Feed f : q.setup.feeds) q.feedState(f.id).onDemand = f.onDemand;
+                q.progress("Queued again after a server restart");
+                running.put(q.id, q);
+                known.put(q.id, q);
+                persistQuietly(q);
+                enqueue(q);
+                requeued++;
+                log.info("Re-queued reconciliation {} after a restart", id);
+            } else {
+                j.onDemand = this::ensureOnDemand;
+                markInterrupted(j, j.status == ReconJob.Status.QUEUED ? INTERRUPTED + " (its input files are no longer available)" : INTERRUPTED);
+                known.put(id, j);
+                failed++;
+                log.info("Reconciliation {} was interrupted by a restart: marked FAILED", id);
+            }
+        }
+        return new int[]{requeued, failed};
+    }
+
+    private boolean inputsAvailable(ReconJob j) {
+        try {
+            for (ReconSetup.Feed f : j.setup.feeds) {
+                for (String ref : List.of(f.baseline, f.testrun)) {
+                    checkRef(ref);
+                    if (!SourceResolver.isS3(ref)) sources.resolve(ref);
+                }
+            }
+            return true;
+        } catch (Exception e) {
+            log.info("Reconciliation {}: inputs no longer available ({})", j.id, e.getMessage());
+            return false;
+        }
+    }
+
+    /**
+     * Take over a job of a dead node: write it with this node's id and check after a moment that no other node did
+     * the same (two servers restarting together). Own jobs need no claim.
+     */
+    private boolean claim(ReconJob j, boolean mine) {
+        if (mine) return true;
+        try {
+            repo.saveMeta(j, node, j.status);
+            Thread.sleep(1500);
+            ReconJob again = repo.load(j.id);
+            return again != null && node.equals(repo.node(j.id));
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return false;
+        } catch (Exception e) {
+            return false;
+        }
     }
 
     // ------------------------------------------------------------------ housekeeping

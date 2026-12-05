@@ -1,7 +1,7 @@
 'use strict';
 /* End-to-end scenarios against a server with security off (default http://localhost:8081). */
 const path = require('path');
-const {BASE, api, waitJob, assert, scenario} = require('./lib');
+const {BASE, CAP_BASE, api, waitJob, assert, scenario} = require('./lib');
 const FIX = path.join(__dirname, 'fixtures');
 
 async function demoJob(user) {
@@ -410,9 +410,12 @@ async function run() {
     assert(/SEC0005: price 101\.6274 → 93\.4972 \+ own change \(risk_weight_pct\)/.test(await mixed.locator('.lbl').innerText()), 'root change formatted: ' + await mixed.locator('.lbl').innerText());
     await mixed.locator('.hd').click();
     assert(/not split/.test(await text(page, '#fwhy .split-note')), 'split note');
-    // gross vs net: a note only when some share exceeds 100%
-    const shares = (await page.locator('#fwhy .impact .muted').allInnerTexts()).map(t => +((/(-?\d+)%/.exec(t) || [])[1] || 0));
-    assert((await page.locator('#fwhy .gross-note').count() > 0) === shares.some(x => Math.abs(x) > 100), 'gross note iff a share > 100%: ' + shares);
+    // shares are of the gross change: never above 100% (and never thousands of % of a near-zero net change); the
+    // note appears iff causes push in opposite directions
+    const shares = (await page.locator('#fwhy .impact .muted').allInnerTexts()).map(t => +((/([\d.,]+)%/.exec(t) || [])[1] || '0').replace(/,/g, ''));
+    assert(shares.every(x => x >= 0 && x <= 100), 'shares within 0..100%: ' + shares);
+    const signs = (await page.locator('#fwhy .impact .num').allInnerTexts()).map(t => /▲/.test(t) ? 1 : /▼/.test(t) ? -1 : 0);
+    assert((await page.locator('#fwhy .gross-note').count() > 0) === (signs.includes(1) && signs.includes(-1)), 'gross note iff causes offset: ' + signs);
     await page.go(`#/job/${j.id}/row/trades?k=TRD0000133`);
     await page.waitForSelector('.infobox');
     const own = await text(page, '.infobox');
@@ -533,6 +536,66 @@ async function run() {
     // dataset page shows the banner too
     await page.go(`#/job/${j.id}/feed/trades`);
     await page.waitForSelector('.schema-banner .ann-EXPECTED');
+  });
+
+  await scenario('18 rows not kept (detail cap): notice, exact counts, review all keeps them unexplained, approve warns', async open => {
+    const started = await api(CAP_BASE, '/demo', {method: 'POST', headers: {'X-User': 'carl'}});
+    const j = await waitJob(CAP_BASE, started.id);
+    assert(j.status === 'DONE', 'capped demo done: ' + j.status);
+    const rv0 = await api(CAP_BASE, `/jobs/${j.id}/review`);
+    assert(rv0.rowsWithIssues === 58 && rv0.unexplained === 58 && rv0.rowsNotKept > 0, 'exact counts with rows not kept: ' + JSON.stringify(rv0).slice(0, 300));
+    const page = await open({base: CAP_BASE});
+    await page.go(`#/job/${j.id}`);
+    await page.waitForSelector('#notkept');
+    const nk = await text(page, '#notkept');
+    assert(/rows with issues are not kept for row-level review \(memory cap\); counts and totals are exact/.test(nk), 'overview notice: ' + nk);
+    assert(/detail-memory-fraction/.test(nk) && /FAIL_TRUNCATED/.test(nk), 'notice gives guidance: ' + nk);
+    assert(/58 of 58 rows with differences still unexplained/.test(await text(page, '.reviewbar')), 'review bar uses exact counts');
+    // the hero amount is the exact total change while nothing is reviewed
+    const hero = await text(page, '#head-unexpl');
+    assert(/not kept for review/.test(hero), 'hero says part of the amount is in rows not kept: ' + hero);
+    await page.shot('18-not-kept-overview');
+    // review every kept trade in the view: the rows not kept stay unexplained
+    await page.go(`#/job/${j.id}/feed/trades?tab=issues`);
+    await page.waitForSelector('#notkept');
+    await page.waitForSelector('#bulk-all');
+    assert(/not in this list/.test(await text(page, '#bulk-notkept')), 'bulk bar warns about rows not kept');
+    await page.click('#bulk-all');
+    await page.check('#annf input[value=EXPECTED]');
+    await page.fill('#ann-c', 'checked');
+    await page.click('#annf button[type=submit]');
+    await page.waitForFunction(() => !document.querySelector('#dlg').open);
+    await page.waitForSelector('#grid .ann-EXPECTED');
+    const tr = (await api(CAP_BASE, `/jobs/${j.id}/review`)).feeds.trades;
+    assert(tr.unexplained === tr.rowsNotKept && tr.unexplained > 0, 'kept rows reviewed, rows not kept unexplained: ' + JSON.stringify(tr).slice(0, 300));
+    await page.go(`#/job/${j.id}`);
+    await page.waitForSelector('#sof');
+    await page.click('#sof [data-dec=APPROVED]');
+    await page.waitForSelector('#dlg[open] #so-notkept');
+    assert(/not kept for row-level review/.test(await text(page, '#so-notkept')), 'approve dialog warns');
+    await page.click('#cfm-no');
+  });
+
+  await scenario('19 wide grid: key column stays visible when scrolling sideways; changed columns per row; sortable columns table', async open => {
+    const page = await open();
+    await page.setViewportSize({width: 900, height: 900});
+    await page.go(`#/job/${job.id}/feed/trades?tab=issues&cols=all`);
+    await page.waitForSelector('#grid table.grid td.key');
+    assert(/Changed columns/.test(await text(page, '#grid thead')), 'changed columns header');
+    assert(await page.locator('#grid td.changedcols .chip').count() > 0, 'changed columns listed per row');
+    const pos = await page.$eval('#grid td.key', td => getComputedStyle(td).position);
+    assert(pos === 'sticky', 'key cell is sticky: ' + pos);
+    const before = await page.$eval('#grid td.key', td => td.getBoundingClientRect().left);
+    await page.$eval('#grid .tablewrap', w => { w.scrollLeft = 600; });
+    await page.waitForTimeout(100);
+    const scrolled = await page.$eval('#grid .tablewrap', w => w.scrollLeft);
+    const after = await page.$eval('#grid td.key', td => td.getBoundingClientRect().left);
+    assert(scrolled > 0 && Math.abs(after - before) < 2, `key column stays put (scrolled ${scrolled}, ${before} -> ${after})`);
+    // columns table: click "Rows differing" to sort by mismatches, largest first
+    await page.click('#coltable th[data-csort=mismatches]');
+    const counts = (await page.locator('#coltable tbody tr td:nth-child(3)').allInnerTexts()).map(t => +t.replace(/\D/g, ''));
+    assert(counts.every((c, i) => i === 0 || counts[i - 1] >= c), 'sorted by rows differing: ' + counts);
+    await page.shot('19-sticky-key');
   });
 }
 

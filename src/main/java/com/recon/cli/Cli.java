@@ -23,7 +23,7 @@ public final class Cli {
         app.setWebApplicationType(WebApplicationType.NONE);
         app.setBannerMode(org.springframework.boot.Banner.Mode.OFF);
         app.setLogStartupInfo(false);
-        List<String> withDefaults = new ArrayList<>(List.of("--logging.level.root=WARN", "--logging.level.com.recon=WARN"));
+        List<String> withDefaults = new ArrayList<>(List.of("--logging.level.root=WARN", "--logging.level.com.recon=WARN", "--recon.cli=true"));
         withDefaults.addAll(springArgs);
         try (ConfigurableApplicationContext ctx = app.run(withDefaults.toArray(String[]::new))) {
             return ctx.getBean(CliRunner.class).run(args);

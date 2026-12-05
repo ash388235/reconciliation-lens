@@ -67,7 +67,7 @@ const TYPE_HELP = {
   ROW: 'Applies to this row only.',
   DRIVER: 'Applies to every row this cause explains (now and, as a rule, in future runs of the template).',
   CAUSE: 'Applies to every row whose root causes are all reviewed, wherever the change travelled.',
-  FEED: 'Fallback for every row of this dataset that has no more specific review.',
+  FEED: 'Fallback for every row of this dataset that has no more specific review, including rows with differences that were not kept for row-level review (memory cap): this is the only review that covers those.',
   SCHEMA: 'Applies to this column missing from (or new in) the test run. Expected / Explained accept the schema change; as a rule, later runs with the same change are accepted too.',
   WARNING: 'Dismisses (Expected / Explained) or confirms (Defect / Open) this stale-data warning only. It does not change the review of the row\'s own difference.'};
 
@@ -168,6 +168,7 @@ async function signoffPanel(el, job) {
     <div class="row center" style="margin-bottom:6px">${signoffBadge(so, true)}
       ${cur ? `<span class="small">by <b>${esc(cur.author)}</b>, ${esc(fmtTime(cur.at))}${cur.comment ? ` — “${esc(cur.comment)}”` : ''}</span>` : '<span class="small muted">Nobody has signed this off yet.</span>'}</div>
     <p class="small">${rv.unexplained ? `<b class="warnc">${+rv.schemaUnexplained ? plural(rv.unexplained, 'issue') : plural(rv.unexplained, 'row') + ' with differences'} still unexplained</b> of ${fmtInt(rv.rowsWithIssues)}${+rv.defects ? `, <b class="worse">${plural(+rv.defects, 'reviewed as Defect', 'reviewed as Defect')}</b>` : ''}${+rv.schemaUnexplained ? `, incl. ${plural(+rv.schemaUnexplained, 'schema change')}` : ''}.` : rv.rowsWithIssues ? `<b class="better">Every difference is reviewed as expected or explained.</b>` : '<b class="better">No differences.</b>'}
+      ${+rv.rowsNotKept ? `<b class="warnc">${fmtInt(+rv.rowsNotKept)} of them not kept for row-level review (memory cap).</b>` : ''}
       Run by <b>${esc(so.runBy || job.runBy || 'unknown')}</b>.${so.fourEyes ? ' Four-eyes: the person who ran it cannot sign it off.' : ''}</p>
     ${so.locked ? '<div class="infobox small">🔒 Approved and locked: reviews cannot be added or changed. An approver can reject it to reopen the review.</div>' : ''}
     ${reason ? `<div class="small muted" id="so-reason">${esc(reason)}</div>` : ''}
@@ -183,13 +184,17 @@ async function signoffPanel(el, job) {
   $$('[data-dec]', el).forEach(b => b.onclick = async () => {
     const decision = b.dataset.dec, comment = $('#so-c', el).value.trim();
     if (decision === 'REJECTED' && !comment) { $('#so-err', el).textContent = 'Give a reason to reject.'; $('#so-c', el).focus(); return; }
-    if (decision === 'APPROVED' && rv.unexplained) {
+    const nk = +rv.rowsNotKept || 0, nkUn = +rv.notKeptUnexplained || 0;
+    if (decision === 'APPROVED' && (rv.unexplained || nk)) {
       const ud = signoffUnexplainedText(job);
       const dft = +rv.defects || 0, sch = +rv.schemaUnexplained || 0;
-      const ok = await appConfirm(`${sch ? plural(rv.unexplained, 'issue') : plural(rv.unexplained, 'row with differences', 'rows with differences')} ${rv.unexplained === 1 ? 'is' : 'are'} still unexplained${ud ? ' (' + ud + ')' : ''}`
-        + `${dft ? `, of which ${dft} ${dft === 1 ? 'is' : 'are'} reviewed as DEFECT` : ''}${sch ? `${dft ? ' and' : ', of which'} ${plural(sch, 'is a schema change', 'are schema changes')}` : ''}. Approve and lock anyway?`,
-        {title: 'Approve with unexplained differences', okText: 'Approve and lock',
-          html: '<p class="small muted">Your comment is recorded with the sign-off. Locking stops further reviews until an approver rejects it.</p>'});
+      const nkTxt = nk ? `<p class="small warnc" id="so-notkept"><b>${fmtInt(nk)} ${nk === 1 ? 'row' : 'rows'} with differences ${nk === 1 ? 'was' : 'were'} not kept for row-level review (memory cap)</b>: nobody could look at ${nk === 1 ? 'it' : 'them'} row by row. `
+        + (nkUn ? `${nkUn === 1 ? 'It counts' : 'They count'} as unexplained above.` : 'They are covered only by the review of the whole dataset.') + '</p>' : '';
+      const ok = await appConfirm(rv.unexplained ? `${sch ? plural(rv.unexplained, 'issue') : plural(rv.unexplained, 'row with differences', 'rows with differences')} ${rv.unexplained === 1 ? 'is' : 'are'} still unexplained${ud ? ' (' + ud + ')' : ''}`
+        + `${dft ? `, of which ${dft} ${dft === 1 ? 'is' : 'are'} reviewed as DEFECT` : ''}${sch ? `${dft ? ' and' : ', of which'} ${plural(sch, 'is a schema change', 'are schema changes')}` : ''}${nkUn ? `${dft || sch ? ' and' : ', of which'} ${fmtInt(nkUn)} ${nkUn === 1 ? 'was' : 'were'} not kept for review` : ''}. Approve and lock anyway?`
+        : `Every kept difference is reviewed, but ${fmtInt(nk)} ${nk === 1 ? 'row was' : 'rows were'} not kept for row-level review. Approve and lock anyway?`,
+        {title: rv.unexplained ? 'Approve with unexplained differences' : 'Approve with rows not kept for review', okText: 'Approve and lock',
+          html: nkTxt + '<p class="small muted">Your comment is recorded with the sign-off. Locking stops further reviews until an approver rejects it.</p>'});
       if (!ok) return;
     }
     b.disabled = true;

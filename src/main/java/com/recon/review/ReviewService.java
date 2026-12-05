@@ -328,6 +328,17 @@ public class ReviewService implements JobService.JobListener {
             c.add(rr.effective());
             rr.unexplained().forEach((col, d) -> un.merge(col, d, BigDecimal::add));
         }
+        // rows the engine counted but did not keep (memory cap): they cannot be reviewed row by row, so they are
+        // unexplained unless a review of the whole feed (FEED) covers them; their change is the exact total change
+        // minus the change of the kept rows
+        ResultViews.NotKept nk = ResultViews.notKept(ix, sc, rows);
+        ReviewEvent fa0 = s.feed(feed);
+        ReviewSnapshot.Effective feedEf = fa0 == null ? null : new ReviewSnapshot.Effective(fa0.status, "FEED", fa0);
+        boolean nkExplained = feedEf != null && feedEf.explained();
+        if (nk.rows() > 0) {
+            c.add(feedEf, nk.rows());
+            if (!nkExplained) nk.deltas().forEach((col, d) -> un.merge(col, d, BigDecimal::add));
+        }
         un.values().removeIf(v -> v.signum() == 0);
         // schema changes of the whole feed: a compared column missing from the test run is an issue to review
         List<Map<String, Object>> schema = new ArrayList<>();
@@ -357,7 +368,16 @@ public class ReviewService implements JobService.JobListener {
         Map<String, String> ud = new LinkedHashMap<>();
         un.forEach((k, v) -> ud.put(k, com.recon.engine.CellComparer.plain(v)));
         m.put("unexplainedDeltas", ud);
-        m.put("truncated", sc.all() && (r.diffRowsTruncated || r.onlyATruncated || r.onlyBTruncated));
+        m.put("truncated", nk.rows() > 0 || sc.all() && (r.diffRowsTruncated || r.onlyATruncated || r.onlyBTruncated));
+        // exact counts with rows not kept: rowsWithIssues above includes them; these say how many and whether a
+        // whole-feed review covers them (the only review that can)
+        m.put("rowsKept", (long) rows.size());
+        m.put("rowsNotKept", nk.rows());
+        m.put("notKeptUnexplained", nkExplained ? 0L : nk.rows());
+        m.put("notKeptCoveredBy", nk.rows() > 0 && feedEf != null ? "FEED" : null);
+        Map<String, String> nkd = new LinkedHashMap<>();
+        if (nk.rows() > 0) nk.deltas().forEach((k, v) -> nkd.put(k, com.recon.engine.CellComparer.plain(v)));
+        m.put("notKeptDeltas", nkd);
         ReviewEvent fa = s.feed(feed);
         m.put("feedAnnotation", fa == null ? null : new ReviewSnapshot.Effective(fa.status, "FEED", fa).json());
         return m;
@@ -384,7 +404,7 @@ public class ReviewService implements JobService.JobListener {
     public Map<String, Object> jobReview(ReconJob job) {
         Map<String, Object> m = new LinkedHashMap<>();
         Map<String, Object> feeds = new LinkedHashMap<>();
-        long un = 0, issues = 0, schemaUn = 0, schemaIs = 0, defects = 0;
+        long un = 0, issues = 0, schemaUn = 0, schemaIs = 0, defects = 0, notKept = 0, notKeptUn = 0;
         for (ReconSetup.Feed f : job.setup.feeds) {
             if (job.result(f.id) == null) continue;
             Map<String, Object> c = counts(job, f.id, ResultViews.Scope.ALL);
@@ -394,12 +414,16 @@ public class ReviewService implements JobService.JobListener {
             schemaUn += ((Number) c.get("schemaUnexplained")).longValue();
             schemaIs += ((Number) c.get("schemaIssues")).longValue();
             defects += ((Number) c.get("DEFECT")).longValue();
+            notKept += ((Number) c.get("rowsNotKept")).longValue();
+            notKeptUn += ((Number) c.get("notKeptUnexplained")).longValue();
         }
         m.put("rowsWithIssues", issues);
         m.put("unexplained", un);
         m.put("schemaIssues", schemaIs);
         m.put("schemaUnexplained", schemaUn);
         m.put("defects", defects);
+        m.put("rowsNotKept", notKept);
+        m.put("notKeptUnexplained", notKeptUn);
         m.put("feeds", feeds);
         m.put("signoff", signoffSummary(job));
         return m;
@@ -412,7 +436,7 @@ public class ReviewService implements JobService.JobListener {
         if (!d.equals("APPROVED") && !d.equals("REJECTED")) throw new IllegalArgumentException("decision must be APPROVED or REJECTED");
         if (d.equals("REJECTED") && (comment == null || comment.isBlank())) throw new IllegalArgumentException("A comment is required to reject");
         String who = user.name();
-        if (fourEyes && who.equalsIgnoreCase(job.runBy == null ? "" : job.runBy))
+        if (fourEyes && job.ranBy(who))
             throw new ForbiddenException("Four-eyes check: " + who + " ran this reconciliation and cannot sign it off");
         ReviewEvent e = new ReviewEvent();
         e.id = newId();
@@ -429,6 +453,10 @@ public class ReviewService implements JobService.JobListener {
         det.put("runBy", job.runBy);
         Map<String, Object> rv = jobReview(job);
         det.put("unexplained", rv.get("unexplained"));
+        if (((Number) rv.get("rowsNotKept")).longValue() > 0) {
+            det.put("rowsNotKept", rv.get("rowsNotKept"));
+            det.put("notKeptUnexplained", rv.get("notKeptUnexplained"));
+        }
         audit.record("SIGNOFF", job.id, who, det);
         return e;
     }
@@ -456,7 +484,7 @@ public class ReviewService implements JobService.JobListener {
         m.put("fourEyes", fourEyes);
         String who = user.name();
         boolean role = user.has(Roles.APPROVER);
-        boolean eyes = !fourEyes || !who.equalsIgnoreCase(job.runBy == null ? "" : job.runBy);
+        boolean eyes = !fourEyes || !job.ranBy(who);
         m.put("canSignOff", role && eyes && job.status == ReconJob.Status.DONE);
         m.put("reason", !role ? "needs role APPROVER" : !eyes ? "four-eyes: you ran this reconciliation" : null);
         m.put("locked", snap.approved());

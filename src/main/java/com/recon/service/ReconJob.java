@@ -12,7 +12,8 @@ import java.util.concurrent.ConcurrentHashMap;
  * and can be reloaded on any server (results per feed are loaded lazily on first access).
  */
 public class ReconJob {
-    public enum Status { QUEUED, RUNNING, DONE, FAILED }
+    /** CANCELLED: stopped by a user (terminal, like DONE and FAILED). */
+    public enum Status { QUEUED, RUNNING, DONE, FAILED, CANCELLED }
 
     public String id;
     public ReconSetup setup;
@@ -21,8 +22,17 @@ public class ReconJob {
     public volatile Status status = Status.QUEUED;
     public volatile String message = "Queued";
     public volatile String error;
-    /** Who started the job (authenticated user, X-User header, CLI user or "anonymous"). */
+    /** Who started the job (authenticated user, X-User header, CLI user or "anonymous"); CLI: "alice (via CLI as os-user)". */
     public String runBy;
+    /**
+     * Every identity behind the run (CLI: the --user name, the OS user and a CI user such as GITHUB_ACTOR), so the
+     * four-eyes check treats the job as run by all of them. Empty for web runs (runBy alone).
+     */
+    public List<String> runIdentities = new ArrayList<>();
+    /** A user asked to cancel the job (checked between steps of the run). */
+    public volatile boolean cancelRequested;
+    /** Who cancelled the job. */
+    public volatile String cancelledBy;
     /** Application version that ran the job. */
     public String appVersion;
     public volatile Instant started;
@@ -96,6 +106,16 @@ public class ReconJob {
 
         public int coveredValues() { return coverage.stream().mapToInt(c -> c.values.size()).sum(); }
     }
+
+    /** True when who ran this job: runBy or any of runIdentities (case-insensitive). */
+    public boolean ranBy(String who) {
+        if (who == null || who.isBlank()) return false;
+        if (who.equalsIgnoreCase(runBy == null ? "" : runBy)) return true;
+        for (String i : runIdentities) if (who.equalsIgnoreCase(i)) return true;
+        return false;
+    }
+
+    public boolean terminal() { return status == Status.DONE || status == Status.FAILED || status == Status.CANCELLED; }
 
     public ReconJob() {}
 

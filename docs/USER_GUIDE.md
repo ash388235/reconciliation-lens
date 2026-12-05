@@ -28,10 +28,22 @@ The button at the right of the header shows your name and roles.
   change (risk_weight_pct, rwa)*, *Securities SEC0005 … + own change (risk_weight_pct)* (a **Reference + own change**),
   *removed / added*, *moved P002 → P004*. The boxes above the list reconcile the change: attributed to causes, not
   attributed (rounding / aggregation), and **still unexplained** (not yet reviewed as expected or explained). Open a
-  cause for the path it travelled, the rows it affects and buttons to **Show these rows**, **Review this cause…**,
+  cause for the path it travelled, the rows it affects and buttons to **Show these rows**, **Review this cause (its N rows)…**,
   explain the root row or see the impact of all changes of that reference data.
-- **Shares are of the net change.** Causes can push in opposite directions, so one cause can be more than 100% of the
-  net change and the shares do not add up to 100%. When that happens a one-line note (with a tooltip) says so.
+- **Shares are of the gross change**: a cause's share is the size of its change divided by the sum of the sizes of all
+  causes' changes, so shares are always 0–100% and add up to 100%, also when causes push in opposite directions and the
+  net change is close to zero (a share of the net change would then read 108,077%). When causes offset each other a
+  one-line note (with a tooltip) says so. The Excel *Causes* sheet uses the same number (*share of gross change %*).
+- **Rows not kept for review** (yellow notice): on very wide feeds with many differences the server keeps only as many
+  difference rows as its memory budget allows. The notice says e.g. *1,073 of 2,073 rows with issues are not kept for
+  row-level review (memory cap); counts and totals are exact*. Those rows still count, and they count as
+  **unexplained** everywhere (review bar, dataset boxes, sign-off, Excel, CLI) because nobody can look at them row by
+  row; only **Review whole dataset…** covers them. The headline *unexplained* amount is then the exact total change
+  minus what the reviewed kept rows explain (the line under it says how much sits in rows not kept). To review them
+  row by row, re-run on a bigger task, raise `recon.engine.detail-memory-fraction`, or mark the dataset *diff on
+  demand* and drill into the part you need.
+- **Headline tiles** show the known measures (RWA, EAD, …) that changed first, then the numeric columns with the most
+  differing rows, so a 1000-column feed shows the columns that matter, not its first six.
 - **Schema change** (red banner, under the review bar): a column the baseline compares is **missing from the test
   run** (dropped, or renamed: a rename shows as one missing and one new column). The banner names the columns per
   dataset; the column cannot be compared, so the dataset is never *MATCH*, its data quality is *ERRORS*, and each
@@ -88,6 +100,10 @@ unparseable-value counts, the data-quality panel, and the rows grid:
 - Other tabs: changed only, removed, added, unchanged, all matched, duplicate keys, and *by link column* (e.g. trades
   grouped by portfolio).
 - Sort by a numeric column to see the biggest changes first; *show unchanged columns* widens the grid.
+- **Wide feeds**: the key column(s) stay visible while you scroll sideways; each row lists its **Changed columns**; the
+  grid shows the 30 differing columns with the most mismatches (with a *Columns* picker: all differing here, all
+  columns, and a column-name filter). The **Columns** table sorts by *Rows differing*, *Change* or name (click the
+  header; wide feeds open sorted by rows differing).
 - **Why?** opens the row page: what changed, the root-cause chain to the reference row that changed, the share of the
   parent's change (e.g. 97% of portfolio P001's RWA change), and **Show full source rows (A / B)**: every column as read
   from the files, side by side, including columns that are not compared.
@@ -101,9 +117,9 @@ review supersedes the previous one and the history is kept (*History* on a row).
 | Review | Where | Covers |
 |---|---|---|
 | a row | row page **Review this row…**, or tick rows in a grid and **Review selected…** / **Review all N rows in this view…** | those rows |
-| a cause | **Review this cause…** in an opened cause | every row that cause explains |
-| a root cause | **Review this cause** on the red root-cause box (e.g. security SEC0005) | every row whose root causes are all reviewed |
-| a dataset | **Review whole dataset…** on the dataset page | every row of it without a more specific review |
+| a cause | **Review this cause (its N rows)…** in an opened cause | every row that cause explains |
+| a root cause | **Review root cause (all rows it reaches)…** on the red root-cause box (e.g. security SEC0005) | every row whose root causes are all reviewed, wherever the change travelled |
+| a dataset | **Review whole dataset…** on the dataset page | every row of it without a more specific review, **including rows not kept for row-level review** (the only review that covers those) |
 
 Badges show the effective review of each row and cause (*Expected · cause* means it comes from the cause review), and
 counts like *3 of 10 unexplained*. The review bar and the "still unexplained" box update immediately.
@@ -125,7 +141,8 @@ counts like *3 of 10 unexplained*. The review bar and the "still unexplained" bo
 The **Review and sign-off** panel on the overview shows the state, who signed and the history. An approver can
 **Approve and lock** (if differences are still unexplained, a dialog names how many rows and how much of the headline
 measure, e.g. *RWA +1,192,512.99 of +4,438,701.52 unexplained in Basel portfolio*, and how many of them are reviewed as
-**Defect** or are schema changes) or **Reject** (comment required).
+**Defect**, are schema changes or were **not kept for row-level review**; the dialog also warns when rows were not kept
+even if a whole-dataset review covers them) or **Reject** (comment required).
 An approved run is locked: reviews are disabled until an approver rejects it. With four-eyes on, the person who ran the
 reconciliation sees why they cannot sign it off.
 
@@ -199,6 +216,11 @@ from this run with its date in it is pre-filled as a pattern); empty keeps this 
 
 ## 9. Audit trail and history
 
+**Runs that do not finish**: a queued or running reconciliation can be **cancelled** on its page (by whoever started
+it, or an admin); it ends as *CANCELLED*. When the server restarts or its task dies, a queued run is queued again
+automatically and a running one is marked *Interrupted (server restarted) — run again*; **Run again** starts the same
+setup as a new run.
+
 **Audit trail** lists every run, finished run (with file fingerprints), review, sign-off, template, rule and export,
 newest first; filter by run id or event type, expand *details*, or **Download CSV**. **Reconciliations** lists runs
 newest first with who ran them, the template and the sign-off state; admins can delete a run (the deletion is audited).
@@ -217,7 +239,12 @@ itself, so with security off it is attributed to the name you set.
 `ALL_DIFFERENCES_EXPLAINED` (every difference reviewed, e.g. by template rules), `WITHIN_THRESHOLDS` (unexplained
 differences within the thresholds file, an allowed schema change, or a new-column warning; the reasons say which), or a
 failure: `FAIL_SCHEMA` (a compared column is missing from the test run and not reviewed as expected),
-`FAIL_DATA_QUALITY`, `FAIL_UNEXPLAINED`, `FAIL_THRESHOLD` (exit code 1), `ERROR` (exit code 2). A schema change fails
+`FAIL_DATA_QUALITY`, `FAIL_TRUNCATED` (rows with differences not kept for row-level review because of the memory cap;
+they cannot be checked against reviews or rules), `FAIL_UNEXPLAINED`, `FAIL_THRESHOLD` (exit code 1, in this order of
+severity), `ERROR` (exit code 2). Rows not kept fail the run unless the whole dataset is reviewed or the thresholds say
+`{"allowTruncated": true}` (then `WITHIN_THRESHOLDS` with a reason line). `--user` is recorded with the OS user and a
+CI user (`CI_USER`, `GITHUB_ACTOR`, `BUILD_USER`): *alice (via CLI as builder)*, and four-eyes treats each of them as
+the person who ran it. A schema change fails
 the run unless the thresholds say `{"allowSchemaChange": true}`; new test-run columns only fail with
 `{"allowNewColumns": false}`. `summary.json` lists them under `schemaChanges`. Data-quality findings fail the run unless the thresholds allow them:
 `{"allowDataQuality": "WARNINGS"}` (or `"ERRORS"`, or per dataset `{"trades": "WARNINGS", "*": "NONE"}`).

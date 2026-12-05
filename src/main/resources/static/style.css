@@ -61,7 +61,7 @@ td.cell-diff{background:#fff6f5}
 /* ---------- badges & chips */
 .badge{display:inline-block;padding:1px 8px;border-radius:10px;font-size:11.5px;font-weight:600;letter-spacing:.2px;white-space:nowrap}
 .badge.MATCH,.badge.DONE,.badge.EQUAL{background:var(--betterbg);color:var(--better)}
-.badge.DIFF,.badge.FAILED{background:var(--worsebg);color:var(--worse)}
+.badge.DIFF,.badge.FAILED,.badge.CANCELLED{background:var(--worsebg);color:var(--worse)}
 .badge.ONLY_A,.badge.REMOVED{background:#fbeee0;color:#9c4a00}
 .badge.ONLY_B,.badge.ADDED{background:var(--addbg);color:var(--add)}
 .badge.RUNNING,.badge.QUEUED,.badge.STALE,.badge.MOVED{background:var(--warnbg);color:var(--warn)}
@@ -299,3 +299,13 @@ select.enc{max-width:260px}
 .schema-banner .chip.schema-col { font-weight: 600; }
 .schema-banner .btn.small { margin-left: 2px; }
 .warnbox.schema-banner{border:2px solid var(--worse)}
+/* wide grids: key columns stay visible while scrolling sideways */
+table.grid td.stk,table.grid th.stk{position:sticky;left:0;z-index:2;background:#fff}
+table.grid th.stk{z-index:3;background:#f1f4f7}
+table.grid tr.onesided td.stk{background:#fbfbfd}
+table.grid .stk-last{box-shadow:inset -2px 0 0 var(--line)}
+table.grid td.changedcols{max-width:260px;overflow:hidden;text-overflow:ellipsis}
+.colpick label.f.inline{display:inline-flex;flex-direction:row;align-items:center;gap:4px;margin:0 0 0 10px}
+.notkept div+div{margin-top:4px}
+.hero-note{margin-top:4px;color:var(--muted,#5b6573)}
+th.sortable .sortmark{color:var(--muted,#5b6573);font-weight:400}

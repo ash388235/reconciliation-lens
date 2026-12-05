@@ -83,8 +83,12 @@ public final class ExcelExporter {
                 }
             }
             if (reviewSums != null) {
-                for (String k : List.of("rowsWithIssues", "unexplained", "explained", "EXPECTED", "EXPLAINED", "DEFECT", "OPEN", "UNREVIEWED"))
+                for (String k : List.of("rowsWithIssues", "unexplained", "explained", "EXPECTED", "EXPLAINED", "DEFECT", "OPEN", "UNREVIEWED",
+                        "rowsKept", "rowsNotKept", "notKeptUnexplained"))
                     if (reviewSums.get(k) != null) mixed(sh, ri++, st, "Review: " + k, reviewSums.get(k));
+                if (reviewSums.get("rowsNotKept") instanceof Number nk && nk.longValue() > 0)
+                    text(sh, ri++, null, "Rows not kept", nk + " row(s) with differences were not kept for row-level review (memory cap); "
+                            + "they are counted as unexplained unless the whole dataset is reviewed. Counts and totals are exact.");
                 Object ud = reviewSums.get("unexplainedDeltas");
                 if (ud instanceof Map<?, ?> m) for (var e : m.entrySet()) mixed(sh, ri++, st, "Unexplained change: " + e.getKey(), e.getValue());
             }
@@ -251,7 +255,7 @@ public final class ExcelExporter {
     @SuppressWarnings("unchecked")
     private static void causesSheet(Workbook wb, Styles st, ReconJob job, String feed, ResultViews.Scope scope, List<Entry> rows, ReconGraph graph) {
         Sheet sh = sheet(wb, "Causes");
-        text(sh, 0, st.head, "scope", "linked dataset", "driver id", "kind", "cause", "rows", "measure", "measure delta", "share of change %",
+        text(sh, 0, st.head, "scope", "linked dataset", "driver id", "kind", "cause", "rows", "measure", "measure delta", "share of gross change %",
                 "review", "unexplained rows", "rows with issues");
         int ri = 1;
         List<ReconSetup.Link> detail = job.setup.linksFrom(feed).stream().filter(l -> !graph.isLookup(l) && job.result(l.to) != null).toList();
@@ -288,7 +292,9 @@ public final class ExcelExporter {
             if (d != null) { b[2] = ((BigDecimal) b[2]).add(d); total = total.add(d); }
             ((ReviewSnapshot.Counter) b[3]).add(graph.effective(feed, e));
         }
-        final BigDecimal tot = total;
+        BigDecimal gross = BigDecimal.ZERO;
+        for (Object[] b : buckets.values()) gross = gross.add(((BigDecimal) b[2]).abs());
+        final BigDecimal tot = gross;
         final String m = measure;
         List<Map.Entry<String, Object[]>> sorted = new ArrayList<>(buckets.entrySet());
         sorted.sort(Comparator.comparing((Map.Entry<String, Object[]> x) -> ((BigDecimal) x.getValue()[2]).abs()).reversed());
@@ -305,7 +311,7 @@ public final class ExcelExporter {
             y.createCell(5).setCellValue((Integer) b[1]);
             y.createCell(6).setCellValue(m == null ? "" : m);
             num(y, 7, m == null ? null : CellComparer.plain((BigDecimal) b[2]), st.number);
-            num(y, 8, m == null || tot.signum() == 0 ? null : ResultViews.pctOf((BigDecimal) b[2], tot), st.number);
+            num(y, 8, m == null ? null : ResultViews.shareOfGross((BigDecimal) b[2], tot), st.number);
             y.createCell(9).setCellValue(((Number) rv.get("unexplained")).longValue() == 0 ? "all explained" : "not fully explained");
             num(y, 10, rv.get("unexplained"), st.integer);
             num(y, 11, rv.get("rowsWithIssues"), st.integer);
@@ -330,8 +336,7 @@ public final class ExcelExporter {
             num(y, 5, d.get("count"), st.integer);
             y.createCell(6).setCellValue(measure);
             num(y, 7, d.get("measureDelta"), st.number);
-            BigDecimal md = d.get("measureDelta") == null ? null : CellComparer.parse(str(d.get("measureDelta")));
-            num(y, 8, md == null || pd == null || pd.signum() == 0 ? null : ResultViews.pctOf(md, pd), st.number);
+            num(y, 8, d.get("sharePct"), st.number);
             Map<String, Object> an = (Map<String, Object>) d.get("annotation");
             Map<String, Object> rv = (Map<String, Object>) d.get("review");
             long un = rv == null ? -1 : ((Number) rv.get("unexplained")).longValue();

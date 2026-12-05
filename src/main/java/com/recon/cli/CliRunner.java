@@ -27,11 +27,13 @@ import java.util.*;
  *   --param=NAME=VALUE                     placeholder value for template sources, e.g. --param=date=2026-12-04
  *   --out=DIR                              where summary.json and one Excel report per feed are written (required)
  *   --thresholds=FILE.json                 optional pass / fail limits (see docs/API.md, "CLI")
- *   --user=NAME                            recorded as runBy (default: OS user)
+ *   --user=NAME                            recorded as runBy (default: OS user); the OS user and a CI user
+ *                                          (CI_USER / GITHUB_ACTOR / BUILD_USER) are recorded with it
  *   --timeout-minutes=N                    give up after N minutes (default 720)
  * </pre>
  * Local file paths are read directly (no recon.input-root needed on the command line). Exit codes: 0 pass,
- * 1 schema change, data quality, unexplained differences or threshold breached, 2 error.
+ * 1 schema change, data quality, rows with differences not kept for review (memory cap), unexplained differences or
+ * threshold breached, 2 error.
  */
 @Component
 public class CliRunner {
@@ -116,29 +118,54 @@ public class CliRunner {
             return ERROR;
         }
         String user = o.user != null && !o.user.isBlank() ? o.user : System.getProperty("user.name", "cli");
-        return CurrentUser.as(user, () -> execute(o, user, out, err));
+        Identity id = identity(o.user, System.getProperty("user.name"), System.getenv());
+        return CurrentUser.as(user, () -> execute(o, user, id, out, err));
     }
 
-    private int execute(Options o, String user, PrintStream out, PrintStream err) {
+    /**
+     * Who runs a CLI job. --user is self-asserted, so the OS user and a CI user (CI_USER, GITHUB_ACTOR, BUILD_USER,
+     * GITLAB_USER_LOGIN) are recorded too: runBy reads "alice (via CLI as builder, CI user bob)" and the four-eyes
+     * check treats the job as run by every one of them.
+     */
+    public record Identity(String runBy, List<String> names) {}
+
+    public static Identity identity(String asserted, String osUser, Map<String, String> env) {
+        String os = osUser == null || osUser.isBlank() ? null : osUser;
+        String ci = null;
+        for (String k : List.of("CI_USER", "GITHUB_ACTOR", "BUILD_USER", "GITLAB_USER_LOGIN")) {
+            String v = env.get(k);
+            if (v != null && !v.isBlank()) { ci = v.trim(); break; }
+        }
+        String main = asserted != null && !asserted.isBlank() ? asserted.trim() : os != null ? os : ci != null ? ci : "cli";
+        List<String> names = new ArrayList<>();
+        for (String n : Arrays.asList(main, os, ci)) if (n != null && names.stream().noneMatch(n::equalsIgnoreCase)) names.add(n);
+        List<String> via = new ArrayList<>();
+        if (os != null && !os.equalsIgnoreCase(main)) via.add("as " + os);
+        if (ci != null && !ci.equalsIgnoreCase(main) && !ci.equalsIgnoreCase(os == null ? "" : os)) via.add("CI user " + ci);
+        return new Identity(main + " (via CLI" + (via.isEmpty() ? "" : " " + String.join(", ", via)) + ")", names);
+    }
+
+    private int execute(Options o, String user, Identity id, PrintStream out, PrintStream err) {
         Path outDir = Path.of(o.out);
         Map<String, Object> report = new LinkedHashMap<>();
         report.put("startedAt", Instant.now().toString());
         report.put("user", user);
+        report.put("runIdentities", id.names());
         report.put("appVersion", AppVersion.version());
         try {
             Files.createDirectories(outDir);
             ReconSetup setup = setup(o);
             localFiles(setup);
-            ReconJob job = jobs.submit(setup, user);
+            ReconJob job = jobs.submit(setup, id.runBy(), id.names());
             report.put("jobId", job.id);
             out.println("Reconciliation " + job.id + " started: " + setup.name);
             Instant deadline = Instant.now().plus(Duration.ofMinutes(o.timeoutMinutes));
-            while (job.status != ReconJob.Status.DONE && job.status != ReconJob.Status.FAILED) {
+            while (!job.terminal()) {
                 if (Instant.now().isAfter(deadline)) throw new IllegalStateException("Timed out after " + o.timeoutMinutes + " minutes");
                 Thread.sleep(200);
                 job = jobs.get(job.id);
             }
-            if (job.status == ReconJob.Status.FAILED) throw new IllegalStateException("Reconciliation failed: " + job.error);
+            if (job.status != ReconJob.Status.DONE) throw new IllegalStateException("Reconciliation " + job.status.name().toLowerCase(Locale.ROOT) + ": " + job.error);
             int code = evaluate(job, o, report);
             for (ReconSetup.Feed f : job.setup.feeds) {
                 if (job.result(f.id) == null) continue;
@@ -213,10 +240,10 @@ public class CliRunner {
     }
 
     /** Verdicts written to summary.json (exit code 0 for the first three, 1 for FAIL_* (most severe first: schema,
-     *  data quality, unexplained, threshold), 2 for ERROR). */
+     *  data quality, truncated detail rows, unexplained, threshold), 2 for ERROR). */
     public static final String MATCH = "MATCH", EXPLAINED = "ALL_DIFFERENCES_EXPLAINED", WITHIN = "WITHIN_THRESHOLDS",
             FAIL_UNEXPLAINED = "FAIL_UNEXPLAINED", FAIL_THRESHOLD = "FAIL_THRESHOLD", FAIL_DATA_QUALITY = "FAIL_DATA_QUALITY",
-            FAIL_SCHEMA = "FAIL_SCHEMA";
+            FAIL_SCHEMA = "FAIL_SCHEMA", FAIL_TRUNCATED = "FAIL_TRUNCATED";
 
     /** Verdict, reasons and per-feed numbers; returns the exit code. */
     @SuppressWarnings("unchecked")
@@ -227,7 +254,7 @@ public class CliRunner {
         Set<String> failures = new LinkedHashSet<>();
         List<Map<String, Object>> feeds = new ArrayList<>();
         List<Map<String, Object>> schemaChanges = new ArrayList<>();
-        long warnNew = 0;
+        long warnNew = 0, truncatedAllowed = 0;
         for (ReconSetup.Feed f : job.setup.feeds) {
             if (job.result(f.id) == null) continue;
             Map<String, Object> sum = ResultViews.summary(job.index(f.id), ResultViews.Scope.ALL);
@@ -281,6 +308,25 @@ public class CliRunner {
                 failures.add(FAIL_DATA_QUALITY);
             }
             long unexplained = ((Number) fr.get("unexplained")).longValue() - schemaUn;     // schema issues are judged above
+            // rows with differences that the engine counted but did not keep (memory cap) cannot be reviewed row by
+            // row: FAIL_TRUNCATED unless a whole-feed review covers them or the thresholds allow it
+            long notKept = n(fr.get("rowsNotKept")), notKeptUn = n(fr.get("notKeptUnexplained"));
+            if (notKeptUn > 0) {
+                if (flag(th.get("allowTruncated"), f.id, false)) {
+                    reasons.add(f.id + ": " + notKeptUn + " of " + fr.get("rowsWithIssues") + " row(s) with differences were not kept for row-level review "
+                            + "(memory cap) and could not be checked against reviews; allowed by {\"allowTruncated\": true}");
+                    unexplained -= notKeptUn;
+                    truncatedAllowed += notKeptUn;
+                } else {
+                    reasons.add(f.id + ": " + notKeptUn + " of " + fr.get("rowsWithIssues") + " row(s) with differences were not kept for row-level review "
+                            + "(memory cap), so they are unexplained; give the job more memory or raise recon.engine.detail-memory-fraction, "
+                            + "review the whole dataset, or allow with thresholds {\"allowTruncated\": true}");
+                    failures.add(FAIL_TRUNCATED);
+                    unexplained -= notKeptUn;           // judged here, not again as FAIL_UNEXPLAINED
+                }
+            } else if (notKept > 0) {
+                reasons.add(f.id + ": " + notKept + " row(s) with differences were not kept for row-level review (memory cap); covered by the review of the whole dataset");
+            }
             long issues = ((Number) fr.get("rowsWithIssues")).longValue() - schemaIssues;
             Long maxUn = limit(th.get("maxUnexplainedRows"), f.id);
             long allowedUn = maxUn == null ? 0 : maxUn;
@@ -334,12 +380,15 @@ public class CliRunner {
         report.put("feeds", feeds);
         report.put("reasons", reasons);
         report.put("failures", new ArrayList<>(failures));
-        // schema, then data quality, then unexplained, then thresholds; never MATCH with a schema change left open
-        String verdict = !failures.isEmpty() ? List.of(FAIL_SCHEMA, FAIL_DATA_QUALITY, FAIL_UNEXPLAINED, FAIL_THRESHOLD).stream()
+        report.put("rowsNotKept", rv.get("rowsNotKept"));
+        report.put("notKeptUnexplained", rv.get("notKeptUnexplained"));
+        // schema, then data quality, then rows not kept (they could not be reviewed at all), then unexplained, then
+        // thresholds; never MATCH with a schema change left open
+        String verdict = !failures.isEmpty() ? List.of(FAIL_SCHEMA, FAIL_DATA_QUALITY, FAIL_TRUNCATED, FAIL_UNEXPLAINED, FAIL_THRESHOLD).stream()
                 .filter(failures::contains).findFirst().orElseThrow()
                 : totalIssues == 0 && warnNew == 0 ? MATCH : totalUn == 0 && warnNew == 0 ? EXPLAINED : WITHIN;
-        if (verdict.equals(WITHIN) && totalUn > 0)
-            reasons.add(totalUn + " issue(s) still unexplained, within the thresholds (" + th.get("maxUnexplainedRows") + ")");
+        if (verdict.equals(WITHIN) && totalUn - truncatedAllowed > 0)
+            reasons.add((totalUn - truncatedAllowed) + " issue(s) still unexplained, within the thresholds (" + th.get("maxUnexplainedRows") + ")");
         report.put("verdict", verdict);
         return failures.isEmpty() ? PASS : FAIL;
     }

@@ -98,7 +98,11 @@ Terms used below:
   which is correct because every row of a key lands in the same partition.
 * Partition files are the **source index** too (section 3): after a partition is diffed it is gzip'd into the
   result store instead of deleted (`recon.source-index=partitions`).
-* Detail rows are capped (`recon.engine.max-detail-rows`, default 1M per category); counts and totals stay exact.
+* Detail rows are capped (`recon.engine.max-detail-rows`, default 1M per category, and the heap budget
+  `recon.engine.detail-memory-fraction`); counts and totals stay exact. Rows with differences that were not kept
+  count as unexplained everywhere (review counts = exact counts minus reviewed kept rows; unexplained amount = exact
+  total change minus the change of reviewed kept rows) unless a FEED review covers the whole dataset; CLI
+  `FAIL_TRUNCATED` unless `allowTruncated`.
 
 ### 2.1 Scale-out beyond one node (next step; the seams exist)
 
@@ -189,8 +193,11 @@ When a feed finishes, everything needed to serve the review later is written to 
 * Any API node can serve any job: the cache is per node and only an optimisation. Put a load balancer in front;
   sticky sessions by job id improve cache hit rate but are not required.
 * Running jobs live on the node that runs them; `job.json` is written at start and its `heartbeat` refreshed while
-  running, so other nodes show progress, and a job whose heartbeat is stale (node died) is reported as FAILED
-  ("interrupted, re-run it") instead of RUNNING forever.
+  running, so other nodes show progress, and a job whose heartbeat is stale (node died) is recorded as FAILED
+  ("Interrupted … — run again") instead of RUNNING forever. At startup a node (stable id `recon.node-id`, lock on
+  `<work-dir>/node.lock`) re-queues the QUEUED jobs it (or a dead node) left behind when their inputs still exist,
+  records interrupted RUNNING ones as FAILED (UI: **Run again**), and removes orphan scratch in `<work-dir>/tmp`.
+  Queued / running jobs can be cancelled (`POST /api/jobs/{id}/cancel`, status CANCELLED).
 * `GET /api/jobs` lists jobs from the store (metadata only), merged with jobs running in this node.
 * Implemented now: all of the above.
 * Next step: a small metadata DB (Postgres/DynamoDB) for job listing/search once there are thousands of jobs
@@ -248,7 +255,7 @@ points somebody drills into**:
 | Concern | Now | Next |
 |---|---|---|
 | API node restart | jobs reload from the store; uploads re-found on disk | uploads dir on NAS/S3 for multi-node |
-| node dies mid-job | heartbeat goes stale -> FAILED "interrupted" | coordinator re-queues the job from its setup |
+| node dies mid-job | heartbeat goes stale -> FAILED "interrupted — run again" (persisted); QUEUED jobs re-queued at restart | coordinator re-queues running jobs from their setup |
 | worker dies mid-partition | (single JVM) job fails with the error | task retried; idempotent outputs |
 | store write fails | job FAILED with the error; partial files not visible (no DONE meta) | retries with backoff |
 | source changed after the run | lookup warns `sourceChanged: true` | keep a copy / version id (S3 versioning) |
@@ -273,7 +280,9 @@ credential chain (env, profile, instance/pod role), never from config files in t
 | `recon.s3.region` | (SDK default) | AWS region for `s3://` sources and the S3 result store |
 | `recon.s3.endpoint` | (AWS) | custom endpoint (MinIO, LocalStack, on-prem S3) |
 | `recon.s3.path-style` | false | path-style addressing (MinIO etc.) |
-| `recon.job-stale-seconds` | 120 | a running job not re-written for this long is shown as interrupted |
+| `recon.job-stale-seconds` | 120 | a running job not re-written for this long is recorded as interrupted |
+| `recon.max-concurrent-jobs` | 2 | jobs running at once per node (others QUEUED) |
+| `recon.node-id` | host + work dir hash | stable node id used to recover this node's jobs after a restart |
 
 ## 8. Measured (4-core container, `-Xmx6g`, local result store)
 

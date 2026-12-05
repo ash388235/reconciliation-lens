@@ -451,6 +451,11 @@ public final class ReconGraph {
             }
         }
         final String pm = primary;
+        // shares are of the gross change (sum of |cause change|): causes can offset each other, and a share of a
+        // near-zero net change (thousands of %) says nothing
+        BigDecimal gross0 = BigDecimal.ZERO;
+        if (pm != null) for (Bucket b : buckets.values()) gross0 = gross0.add(b.deltas.getOrDefault(pm, BigDecimal.ZERO).abs());
+        final BigDecimal gross = gross0;
         List<Map<String, Object>> drivers = new ArrayList<>();
         buckets.values().stream()
                 .sorted(Comparator.comparing((Bucket b) -> pm == null ? BigDecimal.ZERO : b.deltas.getOrDefault(pm, BigDecimal.ZERO).abs()).reversed()
@@ -466,6 +471,7 @@ public final class ReconGraph {
                     b.deltas.forEach((k, v) -> deltas.put(k, CellComparer.plain(v)));
                     d.put("deltas", deltas);
                     d.put("measureDelta", pm == null ? null : CellComparer.plain(b.deltas.getOrDefault(pm, BigDecimal.ZERO)));
+                    d.put("sharePct", pm == null ? null : ResultViews.shareOfGross(b.deltas.getOrDefault(pm, BigDecimal.ZERO), gross));
                     List<Map<String, Object>> own = new ArrayList<>();
                     b.own.entrySet().stream().sorted(Map.Entry.<String, Integer>comparingByValue().reversed())
                             .forEach(x -> own.add(Map.of("column", x.getKey(), "count", x.getValue())));
@@ -495,6 +501,8 @@ public final class ReconGraph {
                     drivers.add(d);
                 });
         m.put("drivers", drivers);
+        m.put("grossDelta", pm == null ? null : CellComparer.plain(gross));
+        m.put("shareBasis", "GROSS");
         m.put("rowsWithIssues", rows.size());
         Map<String, Object> od = job.onDemandInfo(l.to);
         if (od != null) m.putAll(od);
@@ -518,9 +526,16 @@ public final class ReconGraph {
             rec.put("explainedDelta", CellComparer.plain(yd));
             rec.put("unexplained", CellComparer.plain(xd.subtract(yd)));
             rec.put("explainedPct", xd.signum() == 0 ? null : ResultViews.pctOf(yd, xd));
+            if (xRows == null && xi.result().issuesTruncated()) {
+                // part of the change sits in rows that were not kept: it cannot be attributed row by row
+                ResultViews.NotKept nk = ResultViews.notKept(xi, ResultViews.Scope.ALL, xi.all().stream().filter(Entry::hasIssue).toList());
+                rec.put("notKeptRows", nk.rows());
+                rec.put("notKeptDelta", CellComparer.plain(nk.deltas().getOrDefault(pm, BigDecimal.ZERO)));
+            }
             if (review != null) {
                 // one definition everywhere: unexplained = change minus what reviewed rows below (or the row itself) explain
                 BigDecimal un = unexplained(l.from, xRows != null ? xRows : xi.all(), pm);
+                if (xRows == null) un = un.add(notKeptUnexplained(l.from, xi, pm));
                 BigDecimal rv = xd.subtract(un);
                 rec.put("reviewedDelta", CellComparer.plain(rv));
                 rec.put("unreviewedDelta", CellComparer.plain(un));
@@ -691,7 +706,7 @@ public final class ReconGraph {
                     ((List<Map<String, Object>>) d.get("ownColumns")).stream().map(x -> (String) x.get("column")).toList()) + ")"
                     : (String) d.get("label");
             BigDecimal md = d.get("measureDelta") == null ? null : CellComparer.parse((String) d.get("measureDelta"));
-            String share = md == null || pd == null || pd.signum() == 0 ? null : ResultViews.pctOf(md, pd);
+            String share = md == null ? null : (String) d.get("sharePct");
             t.put("driverId", d.get("driverId"));
             t.put("kind", kind);
             t.put("label", lbl);
@@ -843,6 +858,18 @@ public final class ReconGraph {
             if (v != null) t = t.add(v);
         }
         return t;
+    }
+
+    /**
+     * Whole feed: unexplained change of a column in the rows the engine counted but did not keep (memory cap) = exact
+     * total change minus the change of the kept rows; zero when nothing was dropped or a whole-feed review explains them.
+     */
+    public BigDecimal notKeptUnexplained(String feed, ResultIndex xi, String column) {
+        if (!xi.result().issuesTruncated()) return BigDecimal.ZERO;
+        ReviewEvent fa = review == null ? null : review.feed(feed);
+        if (fa != null && ("EXPECTED".equals(fa.status) || "EXPLAINED".equals(fa.status))) return BigDecimal.ZERO;
+        ResultViews.NotKept nk = ResultViews.notKept(xi, ResultViews.Scope.ALL, xi.all().stream().filter(Entry::hasIssue).toList());
+        return nk.deltas().getOrDefault(column, BigDecimal.ZERO);
     }
 
     /** Change of measure c attributable to scope: a row that moved in/out counts only its side inside the scope. */

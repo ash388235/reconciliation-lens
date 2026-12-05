@@ -46,7 +46,9 @@ function fmtC(v, signed) {
 function fmtP(p) {
   if (p == null || p === '' || !isNum(p)) return '';
   const n = +p;
-  return (n > 0 ? '+' : n < 0 ? '−' : '') + Math.abs(n).toLocaleString(LOCALE, {maximumFractionDigits: 2}) + '%';
+  // never "−0%": a change that rounds to zero says how small it is
+  if (Math.abs(n) < 0.005) return n === 0 ? '0%' : (n > 0 ? '+' : '−') + '<0.01%';
+  return (n > 0 ? '+' : '−') + Math.abs(n).toLocaleString(LOCALE, {maximumFractionDigits: 2}) + '%';
 }
 function pctOf(d, base) { return isNum(d) && isNum(base) && +base !== 0 ? 100 * d / Math.abs(base) : null; }
 const pretty = s => { if (!s) return ''; const t = String(s).replace(/_/g, ' '); return t.charAt(0).toUpperCase() + t.slice(1); };
@@ -353,7 +355,7 @@ function nodeHash(jobId, node, trail) {
   const ks = node.ks && node.ks.length ? keysToUrl(node.ks) : node.ksid ? {ksid: node.ksid} : {};
   return base + '/feed/' + encodeURIComponent(node.f) + qs({link: node.l, dir: node.l ? node.d : null, g: node.l ? node.g : null,
     link2: node.l2, dir2: node.l2 ? node.d2 : null, g2: node.l2 ? node.g2 : null, ...ks,
-    n: node.n, tab: v.tab, filter: v.filter, review: v.review, col: v.col, q: v.q, sort: v.sort, page: v.page || null, size: v.size && v.size !== 50 ? v.size : null, cols: v.cols, t});
+    n: node.n, tab: v.tab, filter: v.filter, review: v.review, col: v.col, q: v.q, sort: v.sort, page: v.page || null, size: v.size && v.size !== 50 ? v.size : null, cols: v.cols, cf: v.cf || null, t});
 }
 
 /** Hash for a page reached from the current page: the current page joins the trail (loops are cut). */
@@ -383,7 +385,7 @@ function route() {
       CUR = {job: jobId, v: 'feed', f: path[3], l: q.get('link') || null, d: q.get('dir') || 'down', g: q.getAll('g'),
         l2: q.get('link2') || null, d2: q.get('dir2') || 'down', g2: q.getAll('g2'), ks: keysFromUrl(q), n: q.get('n') || '',
         view: {tab: q.get('tab') || '', filter: q.get('filter') || '', review: q.get('review') || '', col: q.get('col') || '', q: q.get('q') || '', sort: q.get('sort') || '',
-          page: +(q.get('page') || 0), size: +(q.get('size') || 50), cols: q.get('cols') || ''}};
+          page: +(q.get('page') || 0), size: +(q.get('size') || 50), cols: q.get('cols') || '', cf: q.get('cf') || ''}};
       if (!CUR.l) { CUR.g = []; CUR.d = null; }
       if (!CUR.l2) { CUR.g2 = []; CUR.d2 = null; }
       if (CUR.ks === 'expired') {
@@ -420,11 +422,24 @@ async function withJob(id, fn) {
 }
 
 function showProgress(j) {
+  const ended = j.status === 'FAILED' || j.status === 'CANCELLED';
+  const mine = (j.runIdentities || [j.runBy]).some(n => n && ME.user && String(n).toLowerCase() === String(ME.user).toLowerCase()) || (j.runBy || '').toLowerCase() === String(ME.user || '').toLowerCase();
+  const mayCancel = !ended && (can('ADMIN') || (can('ANALYST') && mine));
   app.innerHTML = `<div class="pagehead"><div><h1>${esc(j.name)} <span class="badge ${j.status}">${j.status}</span></h1>
-      <div class="sub">${esc(j.message || '')}</div></div></div>
-    <div class="panel">${j.error ? `<div class="warnbox"><b>The reconciliation failed:</b> ${esc(j.error)}</div>${can('ANALYST') ? `<p><a class="btn" href="#/edit/${esc(j.id)}">Fix the setup and re-run</a></p>` : ''}` : '<p>Running. This page refreshes by itself.</p>'}
+      <div class="sub">${esc(j.message || '')} · run by <b>${esc(j.runBy || 'unknown')}</b></div></div>
+      <div class="row" style="margin:0">${mayCancel ? `<button type="button" class="btn danger" id="job-cancel">Cancel ${j.status === 'QUEUED' ? 'queued run' : 'run'}</button>` : ''}</div></div>
+    <div class="panel">${j.status === 'CANCELLED' ? `<div class="infobox"><b>Cancelled</b>${j.cancelledBy ? ' by ' + esc(j.cancelledBy) : ''}.</div>`
+      : j.error ? `<div class="warnbox"><b>The reconciliation failed:</b> ${esc(j.error)}</div>` : `<p>${j.status === 'QUEUED' ? 'Queued: it starts when a running reconciliation finishes.' : 'Running.'} This page refreshes by itself.</p>`}
+    ${ended && can('ANALYST') ? `<p class="row"><button type="button" class="btn" id="job-rerun">Run again</button> <a class="btn ghost" href="#/edit/${esc(j.id)}">Fix the setup and re-run</a></p>` : ''}
     <div class="log" aria-label="Run log">${esc((j.log || []).join('\n'))}</div></div>`;
-  if (j.status !== 'FAILED') pollTimer = setTimeout(async () => { delete JOBS[j.id]; route(); }, 1000);
+  if ($('#job-cancel')) $('#job-cancel').onclick = async () => {
+    if (!await appConfirm(`Cancel reconciliation ${j.name}?`, {title: 'Cancel run', okText: 'Cancel run'})) return;
+    try { await postJson(`/jobs/${j.id}/cancel`, {}); toast('Cancelled.'); delete JOBS[j.id]; route(); } catch (e) { toast(e.message, true); }
+  };
+  if ($('#job-rerun')) $('#job-rerun').onclick = async () => {
+    try { const n = await postJson(`/jobs/${j.id}/rerun`, {}); toast('Started again as ' + n.id); location.hash = '#/job/' + encodeURIComponent(n.id); } catch (e) { toast(e.message, true); }
+  };
+  if (!ended) pollTimer = setTimeout(async () => { delete JOBS[j.id]; route(); }, 1000);
 }
 
 // ---------------------------------------------------------------- breadcrumbs
@@ -546,7 +561,7 @@ function stepBox(job, st, cls = '', opts = {}) {
     <a class="key" href="${esc(hashFrom({v: 'row', f: st.feed, k: st.rawKey}))}" title="Why did this change?">${esc(st.key)}</a> ${status}
     <div class="ch">${changeList(st.changes)}</div>
     ${isRoot && opts.annotate !== false ? `<div class="stepact">${annBadge(opts.annotation)}
-      <button type="button" class="btn link small" data-ann-cause="${esc(st.feed)}" data-ann-key="${esc(st.rawKey)}" data-ann-label="${esc(feedName(job, st.feed) + ' ' + st.key)}" ${annDisabled(job)}>Review this cause</button></div>` : ''}</div>`;
+      <button type="button" class="btn link small" data-ann-cause="${esc(st.feed)}" data-ann-key="${esc(st.rawKey)}" data-ann-label="${esc(feedName(job, st.feed) + ' ' + st.key)}" ${annDisabled(job)} title="Reviews the reference row that changed: every row whose root causes are all reviewed counts as explained, wherever the change travelled">Review root cause (all rows it reaches)…</button></div>` : ''}</div>`;
 }
 const linkArrow = txt => `<div class="link-arrow" aria-hidden="true"><b>→</b>${esc(txt || '')}</div>`;
 
@@ -596,6 +611,13 @@ function ownColsHtml(d, max = 5) {
     + (oc.length > max ? `<span class="muted small"> +${oc.length - max}</span>` : '');
 }
 
+/** A share in % (0–100): whole numbers, one decimal below 10%, "<0.1%" for tiny non-zero shares. */
+function fmtShare(p) {
+  p = Math.abs(+p);
+  if (p > 0 && p < 0.1) return '<0.1%';
+  return (p < 10 && p !== Math.round(p) ? fmtN(p, 1) : fmtInt(Math.round(p))) + '%';
+}
+
 /** "3 of 10 unexplained" for a review-count object. */
 function reviewCountHtml(rv) {
   if (!rv || !rv.rowsWithIssues) return '';
@@ -613,15 +635,16 @@ function causesHtml(ctx) {
   const childName = feedName(job, le.feed);
   if (!le.drivers || !le.drivers.length) return `<div class="empty">No ${esc(childName.toLowerCase())} rows changed${ctx.subject.key ? ' for this ' + esc(feedName(job, ctx.subject.feed).toLowerCase()) : ''}.</div>`;
   const maxAbs = Math.max(1e-9, ...le.drivers.map(d => Math.abs(+d.measureDelta || 0)));
-  const total = ctx.parentDelta != null && +ctx.parentDelta ? +ctx.parentDelta : le.drivers.reduce((a, d) => a + (+d.measureDelta || 0), 0);
   const main = le.drivers.filter(d => +d.measureDelta !== 0), quiet = le.drivers.length - main.length;
-  const gross = total && le.drivers.some(d => Math.abs(100 * (+d.measureDelta || 0) / total) > 100);
-  return `${gross ? `<p class="small muted gross-note" title="Each share is the cause's change divided by the net change of ${esc(mName(m))}. Causes that push in opposite directions offset each other, so a single cause can be more than 100% of the net change, and the shares do not add up to 100%.">Shares are of the net change: causes offset each other, so some exceed 100%. <span aria-hidden="true">ⓘ</span></p>` : ''}
+  // shares come from the server: |cause change| / sum of |cause changes| (gross), so they stay 0–100% even when causes
+  // offset each other and the net change is near zero
+  const offset = main.some(d => +d.measureDelta > 0) && main.some(d => +d.measureDelta < 0);
+  return `${offset ? `<p class="small muted gross-note" title="Each share is the size of the cause's change divided by the sum of the sizes of all causes' changes of ${esc(mName(m))} (gross change${le.grossDelta != null ? ': ' + esc(fmtN(le.grossDelta)) : ''}). Causes push in opposite directions here, so a share of the net change would be meaningless.">Shares are of the gross change (causes push in opposite directions). <span aria-hidden="true">ⓘ</span></p>` : ''}
   <div class="causes">${le.drivers.map((d, i) => {
     const h = driverHeadline(job, d, childName);
     const md = +d.measureDelta || 0, t = tone(m, md);
     const w = Math.abs(md) / maxAbs * 50;
-    const share = total ? Math.round(100 * md / total) : null;
+    const share = d.sharePct != null ? +d.sharePct : null;
     return `<div class="cause ${md === 0 && main.length ? 'quiet hide' : ''}" data-i="${i}">
       <button class="hd" type="button" aria-expanded="false">
         <span class="rank">${i + 1}</span>
@@ -631,7 +654,7 @@ function causesHtml(ctx) {
             ${d.ownColumns && d.ownColumns.length ? ' · fields: ' + ownColsHtml(d) : ''}</div>
           <div class="meta">${annBadge(d.annotation)} ${reviewCountHtml(d.review)}</div></span>
         <span class="impact" title="Change in ${esc(mName(m))} attributed to this cause">
-          <span class="num ${t}">${arrow(md)} ${esc(fmtD(md))} <span class="muted small">${share != null && isFinite(share) ? share + '% of change' : ''}</span></span>
+          <span class="num ${t}">${arrow(md)} ${esc(fmtD(md))} <span class="muted small">${share != null && isFinite(share) ? fmtShare(share) + (offset ? ' of gross change' : ' of change') : ''}</span></span>
           <span class="bar"><span class="mid"></span><i style="background:${toneColor(t || 'neutral')};${md >= 0 ? `left:50%;width:${w}%` : `right:50%;width:${w}%`}"></i></span>
         </span>
       </button>
@@ -678,7 +701,7 @@ function causeBodyHtml(ctx, d) {
   if (sc && sc.keys && sc.keys.length) {
     acts.push(`<a class="btn small ghost" href="${esc(hashFrom({v: 'feed', f: sc.feed || le.feed, ks: sc.keys, n: (d.kind === 'REFERENCE_CHANGE' ? 'affected by ' : '') + driverHeadline(job, d, childName).title.slice(0, 60), view: {tab: 'issues', sort: le.measure}}))}">Show ${sc.truncated ? 'first ' + fmtInt(sc.keys.length) + ' of ' : ''}these ${plural(sc.total, childName.toLowerCase() + ' row')}</a>`);
   }
-  if (d.driverId) acts.push(`<button type="button" class="btn small" data-ann-driver="${esc(d.driverId)}" data-ann-feed="${esc(le.feed)}" data-ann-label="${esc(driverHeadline(job, d, childName).title)}" ${annDisabled(job)}>Review this cause…</button>`);
+  if (d.driverId) acts.push(`<button type="button" class="btn small" data-ann-driver="${esc(d.driverId)}" data-ann-feed="${esc(le.feed)}" data-ann-label="${esc(driverHeadline(job, d, childName).title)}" ${annDisabled(job)} title="Reviews this cause as a whole: every ${esc(childName.toLowerCase())} row it explains (${fmtInt(d.count)} here)">Review this cause (its ${plural(d.count, 'row')})…</button>`);
   for (const r of (d.rootCauses || []).slice(0, 3)) {
     acts.push(`<a class="btn small ghost" href="${esc(hashFrom({v: 'row', f: r.feed, k: r.rawKey}))}">Explain ${esc(feedName(job, r.feed))} ${esc(r.key)}</a>`);
     if (job.links.some(l => l.to === r.feed && isLookup(job, l)))
@@ -785,12 +808,16 @@ function isMeasureCol(job, feedId, col) {
   return type === 'NUMERIC' || measureRank(col) < 100;
 }
 function kpisHtml(job, feedId, sum, max = 6) {
-  const cols = (sum.columns || []).filter(c => c.numeric && c.totalDiff != null)
-    .sort((a, b) => measureRank(a.column) - measureRank(b.column) || (+b.totalDiff !== 0) - (+a.totalDiff !== 0));
+  // which measures get a tile: known measures (rwa, ead, …) that changed, then the other numeric columns that changed,
+  // most mismatching rows first, then the biggest relative total change (wide feeds: not just the first columns)
+  const cols = (sum.columns || []).filter(c => c.numeric && c.totalDiff != null);
+  const pref = c => measureRank(c.column) < 100, moved = c => +c.totalDiff !== 0;
+  const tier = c => moved(c) ? (pref(c) ? 0 : 1) : (pref(c) ? 2 : 3);
+  cols.sort((a, b) => tier(a) - tier(b) || (pref(a) && pref(b) ? measureRank(a.column) - measureRank(b.column) : 0)
+    || (+b.mismatches || 0) - (+a.mismatches || 0) || Math.abs(+b.totalDiffPct || 0) - Math.abs(+a.totalDiffPct || 0));
   // a measure the test run no longer has: shown as missing, never silently dropped
   const missing = (sum.columnsOnlyInA || []).filter(c => isMeasureCol(job, feedId, c)).sort((a, b) => measureRank(a) - measureRank(b));
-  const shown = cols.filter(c => +c.totalDiff !== 0).concat(cols.filter(c => +c.totalDiff === 0)).slice(0, Math.max(1, max - missing.length))
-    .sort((a, b) => measureRank(a.column) - measureRank(b.column));
+  const shown = cols.slice(0, Math.max(1, max - missing.length));
   if (!shown.length && !missing.length) return '';
   const missTile = c => `<a class="kpi kpi-missing" href="${esc(hashFrom({v: 'feed', f: feedId}))}" style="text-decoration:none;color:inherit" title="${esc(c)} is in the baseline file but not in the test-run file, so it was not compared">
       <div class="n">${esc(mName(c))}</div><div class="dv worse">missing in test run</div><div class="ab">column not in the test-run file · not compared</div></a>`;
@@ -800,8 +827,21 @@ function kpisHtml(job, feedId, sum, max = 6) {
     return `<a class="kpi" href="${esc(href)}" style="text-decoration:none;color:inherit" title="Rows where ${esc(c.column)} differs, biggest change first">
       <div class="n">${esc(mName(c.column))}</div>
       <div class="dv ${t}">${+c.totalDiff ? arrow(c.totalDiff) + ' ' : ''}${esc(fmtC(c.totalDiff, true))} <span class="pc ${t}">${esc(fmtP(c.totalDiffPct))}</span></div>
-      <div class="ab" title="${esc(fmtN(c.totalA))} → ${esc(fmtN(c.totalB))}">${esc(fmtC(c.totalA))} → ${esc(fmtC(c.totalB))} · ${plural(c.mismatches, 'row')} differ</div>${exclNote(c) ? `<div>${exclNote(c)}</div>` : ''}</a>`;
+      <div class="ab" title="${esc(fmtN(c.totalA))} → ${esc(fmtN(c.totalB))}">${esc(fmtC(c.totalA))} → ${esc(fmtC(c.totalB))} · ${plural(c.mismatches, 'row')} ${+c.mismatches === 1 ? 'differs' : 'differ'}</div>${exclNote(c) ? `<div>${exclNote(c)}</div>` : ''}</a>`;
   }).join('')}</div>`;
+}
+
+/** Caveats under the headline "unexplained" amount: rows not kept for review, and offsetting changes. */
+function heroNote(rv, headM) {
+  const col = headM.column, un = +((rv.unexplainedDeltas || {})[col] || 0), td = +headM.totalDiff || 0;
+  const notes = [];
+  if (+rv.notKeptUnexplained > 0) {
+    const nkd = (rv.notKeptDeltas || {})[col];
+    notes.push(`incl. ${nkd != null ? esc(fmtD(nkd)) + ' in ' : ''}${plural(+rv.notKeptUnexplained, 'row')} not kept for review (exact total change minus the kept rows)`);
+  }
+  if (Math.abs(un) > Math.abs(td) * 1.0001 + 0.005)
+    notes.push('rows changed in opposite directions offset each other in the net change, so the unexplained part is larger than the net change');
+  return notes.length ? `<div class="small hero-note">${notes.join('; ')}.</div>` : '';
 }
 
 async function showOverview(job, seq) {
@@ -834,7 +874,7 @@ async function showOverview(job, seq) {
     <section class="reviewbar ${rv.unexplained ? 'open' : 'done'}" aria-label="Review status">
       <div class="big"><div class="v">${fmtInt(rv.unexplained || 0)}</div><div class="l">of ${[(rv.rowsWithIssues || 0) - schemaN || !schemaN ? plural((rv.rowsWithIssues || 0) - schemaN, 'row') + ' with differences' : '', schemaN ? plural(schemaN, 'schema change') : ''].filter(Boolean).join(' and ')} <b>still unexplained</b></div></div>
       ${headM && +headM.totalDiff ? `<div class="big" id="head-unexpl"><div class="v ${+(ud0[headM.column] || 0) ? 'warnc' : 'better'}">${esc(fmtD(ud0[headM.column] || 0))}</div>
-        <div class="l">of the ${esc(fmtD(headM.totalDiff))} ${esc(feedName(job, top.id).toLowerCase())} ${esc(mName(headM.column))} change is unexplained</div></div>`
+        <div class="l">of the ${esc(fmtD(headM.totalDiff))} ${esc(feedName(job, top.id).toLowerCase())} ${esc(mName(headM.column))} change is unexplained${heroNote(topRv, headM)}</div></div>`
         : headM && (+topRv.unexplained || 0) - (+topRv.schemaUnexplained || 0) > 0 ? `<div class="big" id="head-unexpl"><div class="v warnc">${fmtInt(topRv.unexplained - (+topRv.schemaUnexplained || 0))}</div>
         <div class="l">${esc(feedName(job, top.id).toLowerCase())} row${topRv.unexplained - (+topRv.schemaUnexplained || 0) === 1 ? '' : 's'} still unexplained; the ${esc(mName(headM.column))} total did not change</div></div>` : ''}
       <div class="feedrev">${job.feeds.filter(f => f.summary && f.summary.review && f.summary.review.rowsWithIssues).map(f => `<a href="${esc(hashFrom({v: 'feed', f: f.id, view: {tab: 'issues', review: f.summary.review.unexplained ? 'unexplained' : ''}}))}">${esc(feedName(job, f.id))}</a> ${reviewCountHtml(f.summary.review)}`).join('<br>') || '<span class="better">No differences to review.</span>'}</div>
@@ -842,6 +882,7 @@ async function showOverview(job, seq) {
       <div><div class="small muted">Sign-off</div>${signoffBadge(so, true)}<div><a href="#signoff" class="small">${so.state === 'APPROVED' ? 'View sign-off' : can('APPROVER') ? 'Approve or reject' : 'Details'}</a></div></div>
     </section>
     ${schemaFeeds.map(f => schemaBannerHtml(job, f.id, schemaItems(f), {link: true, review: true})).join('')}
+    ${notKeptNoticeHtml(job, job.feeds.map(f => ({id: f.id, rv: (rv.feeds || {})[f.id] || (f.summary || {}).review})))}
     <div id="stale"></div>
     ${dqBad.length ? `<div class="warnbox" role="alert"><b>Data quality:</b> ${dqBad.map(f => `<a href="${esc(hashFrom({v: 'feed', f: f.id}))}#dq">${esc(feedName(job, f.id))}</a> <span class="badge DQ-${esc(f.summary.dataQuality.verdict)}">${esc(f.summary.dataQuality.verdict)}</span> ${esc(dqShort(f.summary.dataQuality))}`).join(' · ')}</div>` : ''}
     <section class="panel" aria-labelledby="h-lin"><div class="panel-h"><h2 id="h-lin">Datasets and how they link</h2>
@@ -1030,6 +1071,7 @@ async function showFeed(job, seq) {
     ${fa ? `<div class="annline">${annBadge(fa)} Whole-dataset review: ${annText(fa)}</div>` : ''}
     ${job.feeds.length > 1 ? `<div class="panel tight">${lineageHtml(job, {compact: true, current: fid, hrefFor: f => hashFrom({v: 'feed', f: f.id})})}</div>` : ''}
     ${!scoped ? schemaBannerHtml(job, fid, rv.schema || [], {review: true}) : ''}
+    ${notKeptNoticeHtml(job, [{id: fid, rv}])}
     ${schemaNote(sum)}
     <div class="cards">
       ${card('Rows A / B', fmtInt(sum.rowsA) + ' / ' + fmtInt(sum.rowsB), 'all', '', 'Rows in baseline / test run')}
@@ -1069,11 +1111,19 @@ async function showFeed(job, seq) {
   bindAnnButtons(app, job, () => { invalidateJob(job.id); route(); });
   const fb = $('[data-ann-feed-all]');
   if (fb) fb.onclick = () => annotateDialog(job, {type: 'FEED', feed: fid, label: 'the whole ' + feedName(job, fid).toLowerCase() + ' dataset'}, () => { invalidateJob(job.id); route(); });
+  // wide feeds: columns with most mismatches first (click a header to sort by it; again for file order)
+  let csort = sum.columns.length > 30 ? 'mismatches' : '';
+  let allShown = false;
   const renderCols = all => {
+    allShown = all;
     const cols = sum.columns.filter(c => all || c.mismatches > 0 || (c.numeric && c.totalDiff != null && +c.totalDiff !== 0) || (+c.parseErrorsA || 0) + (+c.parseErrorsB || 0) > 0);
+    if (csort === 'mismatches') cols.sort((a, b) => (+b.mismatches || 0) - (+a.mismatches || 0));
+    else if (csort === 'change') cols.sort((a, b) => Math.abs(+b.totalDiff || 0) - Math.abs(+a.totalDiff || 0));
+    else if (csort === 'column') cols.sort((a, b) => a.column.localeCompare(b.column));
     const anyPE = sum.columns.some(c => (+c.parseErrorsA || 0) + (+c.parseErrorsB || 0) > 0);
-    $('#coltable').innerHTML = cols.length ? `<table><thead><tr><th>Column</th><th>Type</th><th class="num">Rows differing</th>
-      <th class="num">Total A</th><th class="num">Total B</th><th class="num">Change</th><th class="num">%</th>${anyPE ? '<th class="num">Unparseable A / B</th>' : ''}</tr></thead><tbody>
+    const sh = (key, label, cls) => `<th class="sortable ${cls || ''} ${csort === key ? 'sorted' : ''}" data-csort="${key}" tabindex="0" aria-sort="${csort === key ? (key === 'column' ? 'ascending' : 'descending') : 'none'}" title="Click to sort${key === 'column' ? ' by name' : ' (largest first)'}; click again for file order">${label}${csort === key ? ' ▾' : ''}</th>`;
+    $('#coltable').innerHTML = cols.length ? `<table id="coltab"><thead><tr>${sh('column', 'Column')}<th>Type</th>${sh('mismatches', 'Rows differing', 'num')}
+      <th class="num">Total A</th><th class="num">Total B</th>${sh('change', 'Change', 'num')}<th class="num">%</th>${anyPE ? '<th class="num">Unparseable A / B</th>' : ''}</tr></thead><tbody>
       ${cols.map(c => { const t = tone(c.column, c.totalDiff); const pe = (+c.parseErrorsA || 0) + (+c.parseErrorsB || 0); const noTot = c.numeric && c.totalA == null;
         return `<tr class="clickable" data-col="${esc(c.column)}" tabindex="0" title="${esc(c.rule)}">
         <td><b>${esc(c.column)}</b></td><td class="small muted">${esc(String(c.type || (c.numeric ? 'NUMERIC' : 'TEXT')).toLowerCase())}</td>
@@ -1083,6 +1133,10 @@ async function showFeed(job, seq) {
         <td class="num ${t}">${c.totalDiff != null && +c.totalDiff !== 0 ? arrow(c.totalDiff) + ' ' + fmtD(c.totalDiff) : ''}</td><td class="num ${t}">${+c.totalDiff ? fmtP(c.totalDiffPct) : ''}</td>`}
         ${anyPE ? `<td class="num ${pe ? 'worse' : ''}">${pe ? fmtInt(c.parseErrorsA || 0) + ' / ' + fmtInt(c.parseErrorsB || 0) : ''}</td>` : ''}</tr>`; }).join('')}
       </tbody></table>` : '<div class="empty">All compared columns match.</div>';
+    $$('#coltable th[data-csort]').forEach(th => {
+      const f = () => { csort = csort === th.dataset.csort ? '' : th.dataset.csort; renderCols(allShown); };
+      th.onclick = f; th.onkeydown = e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); f(); } };
+    });
     $$('#coltable tr[data-col]').forEach(tr => {
       const goCol = () => { const c = sum.columns.find(x => x.column === tr.dataset.col); setView({tab: 'changed', col: c.mismatches ? c.column : '', sort: c.numeric ? c.column : v.sort, page: 0}); };
       tr.onclick = goCol; tr.onkeydown = e => { if (e.key === 'Enter') goCol(); };
@@ -1222,10 +1276,26 @@ function schemaBannerHtml(job, fid, schema, opts = {}) {
   </div>`;
 }
 
+/**
+ * Prominent notice for rows with differences the engine counted but did not keep (memory cap): they cannot be reviewed
+ * row by row, count as unexplained until the whole dataset is reviewed, and the guidance to keep them next time.
+ */
+function notKeptNoticeHtml(job, items) {
+  const list = items.filter(x => x.rv && +x.rv.rowsNotKept > 0);
+  if (!list.length) return '';
+  return `<div class="warnbox notkept" role="alert" id="notkept">${list.map(x => {
+    const rv = x.rv, nk = +rv.rowsNotKept, all = +rv.rowsWithIssues - (+rv.schemaIssues || 0), un = +rv.notKeptUnexplained || 0;
+    return `<div><b>${esc(feedName(job, x.id))}: ${fmtInt(nk)} of ${plural(all, 'row')} with issues ${nk === 1 ? 'is' : 'are'} not kept for row-level review (memory cap); counts and totals are exact.</b>
+      ${un ? `They count as <b>unexplained</b> (they cannot be reviewed row by row): only a review of the whole dataset (<i>Review whole dataset…</i>) covers them.`
+        : `They are covered by the review of the whole dataset (${esc((rv.feedAnnotation || {}).status || '')}).`}</div>`;
+  }).join('')}
+    <div class="small">To review them row by row, re-run on a bigger task (more heap, e.g. a 32 GB task), raise <code>recon.engine.detail-memory-fraction</code>, or mark the dataset <i>diff on demand</i> and drill into the part you need. In CI the run fails with <code>FAIL_TRUNCATED</code> unless the thresholds say <code>{"allowTruncated": true}</code>.</div></div>`;
+}
+
 function schemaNote(s) {
   const parts = [];
   if (s.columnsIgnored && s.columnsIgnored.length) parts.push('<span class="muted">Not compared:</span> ' + s.columnsIgnored.map(c => `<span class="chip">${esc(c)}</span>`).join(''));
-  if (s.truncated) parts.push(`<b>Detail rows were capped</b> at ${fmtInt(s.detailRowsKept || 0)} kept rows (counts, totals and column statistics are exact; any row can still be looked up in the source). ` +
+  if (s.truncated && !(s.review && +s.review.rowsNotKept > 0)) parts.push(`<b>Detail rows were capped</b> at ${fmtInt(s.detailRowsKept || 0)} kept rows (counts, totals and column statistics are exact; any row can still be looked up in the source). ` +
     (s.detailRowBudget ? 'The cap came from the memory budget for this feed\'s width: give the server more heap or raise recon.engine.detail-memory-fraction.' : 'Raise recon.engine.max-detail-rows to keep more.'));
   if (s.groupsTotal > 200) parts.push(`<span class="muted">Scope has ${fmtInt(s.groupsTotal)} groups.</span>`);
   return parts.length ? `<div class="small" style="margin:-4px 0 10px">${parts.join(' &nbsp; ')}</div>` : '';
@@ -1283,8 +1353,14 @@ async function loadGrid(job) {
   FV.sel.clear();
   if (v.tab.startsWith('groups:')) g.innerHTML = groupsTable(job, d, v.tab.slice(7));
   else if (v.tab === 'dups') g.innerHTML = dupsTable(d);
-  else g.innerHTML = gridTable(job, d);
+  else { g.innerHTML = gridTable(job, d); stickKeys($('table.grid', g)); }
   if (v.tab !== 'dups') g.insertAdjacentHTML('beforeend', pager(d));
+  if ($('#f-colset', g)) $('#f-colset', g).onchange = e => setView({cols: e.target.value}, true);
+  if ($('#f-cf', g)) {
+    let t; const cf = $('#f-cf', g);
+    if (FV.cfFocus) { FV.cfFocus = false; cf.focus(); cf.setSelectionRange(cf.value.length, cf.value.length); }
+    cf.oninput = () => { clearTimeout(t); t = setTimeout(() => { FV.cfFocus = true; setView({cf: cf.value}, true); }, 400); };
+  }
   renderBulk(job);
   $$('[data-page]', g).forEach(b => b.onclick = () => setView({page: +b.dataset.page}));
   $$('th[data-sort]', g).forEach(th => {
@@ -1313,7 +1389,8 @@ function renderBulk(job) {
   el.innerHTML = `<span class="small">${n ? `<b>${plural(n, 'row')}</b> selected` : 'Tick rows to review several at once, or'}</span>
     <button type="button" class="btn small" id="bulk-sel" ${n ? '' : 'disabled'} ${annDisabled(job)}>Review selected…</button>
     <button type="button" class="btn small ghost" id="bulk-all" ${d.total > 10000 ? 'disabled title="More than 10,000 rows: narrow the view first"' : ''} ${annDisabled(job)}>Review all ${plural(d.total, 'row')} in this view…</button>
-    ${n ? '<button type="button" class="btn link small" id="bulk-clear">Clear selection</button>' : ''}`;
+    ${n ? '<button type="button" class="btn link small" id="bulk-clear">Clear selection</button>' : ''}
+    ${FV.sum && FV.sum.review && +FV.sum.review.notKeptUnexplained ? `<span class="small warnc" id="bulk-notkept">${fmtInt(+FV.sum.review.notKeptUnexplained)} more ${+FV.sum.review.notKeptUnexplained === 1 ? 'row was' : 'rows were'} not kept for row-level review and ${+FV.sum.review.notKeptUnexplained === 1 ? 'is' : 'are'} not in this list: only <i>Review whole dataset…</i> covers them.</span>` : ''}`;
   const done = () => { invalidateJob(job.id); route(); };
   const fname = feedName(job, CUR.f).toLowerCase();
   $('#bulk-sel').onclick = () => annotateDialog(job, {type: 'ROW', feed: CUR.f, keys: [...FV.sel], label: plural(FV.sel.size, 'selected ' + fname + ' row')}, done);
@@ -1392,12 +1469,8 @@ function sideValue(d, r, name) {
 function gridTable(job, d) {
   if (!d.rows.length) return `<div class="empty">No rows${CUR.view.q ? ' match the search' : ''}.</div>`;
   const v = CUR.view;
-  let idx = d.columns.map((c, i) => i);
-  if (v.cols !== 'all' && v.tab !== 'equal') {
-    const diffRows = d.rows.filter(r => r.cells);
-    const shown = idx.filter(i => diffRows.some(r => r.cells[i] && r.cells[i].m) || d.columns[i].name === v.sort);
-    if (shown.length && diffRows.length) idx = shown;
-  }
+  const pick = gridColumns(d, v);
+  const idx = pick.idx;
   const selectable = can('ANALYST') && ['issues', 'changed', 'onlyA', 'onlyB'].includes(v.tab) && !jobLocked(job);
   const sideCell = (r, c) => {
     const x = sideValue(d, r, c.name);
@@ -1405,24 +1478,81 @@ function gridTable(job, d) {
     const txt = c.numeric ? fmtN(x) : x;
     return `<td class="${c.numeric ? 'num' : ''} side-${r.side}" title="${r.side === 'A' ? 'Baseline only (removed in test run)' : 'Test run only (added)'}">${r.side === 'A' ? `<span class="a">${esc(txt)}</span>` : `<b>${esc(txt)}</b>`}</td>`;
   };
-  return `<div class="tablewrap"><table aria-label="Rows, baseline to test run"><thead><tr>
-      ${selectable ? `<th class="selc"><input type="checkbox" id="selall" aria-label="Select all rows on this page"></th>` : ''}
-      ${d.keyColumns.map(k => `<th>${esc(k)}</th>`).join('')}
-      <th>Status</th><th>Review</th><th>Linked data</th>
+  const changedOf = r => r.cells ? d.columns.map((c, i) => r.cells[i] && r.cells[i].m ? c.name : null).filter(Boolean) : [];
+  const changedHtml = r => {
+    const ch = changedOf(r);
+    if (!r.cells) return '<td class="muted small">–</td>';
+    if (!ch.length) return '<td class="muted small">none</td>';
+    return `<td class="changedcols small" title="${esc(ch.join(', '))}">${ch.slice(0, 4).map(c => `<span class="chip">${esc(c)}</span>`).join('')}${ch.length > 4 ? ` <span class="muted">+${ch.length - 4}</span>` : ''}</td>`;
+  };
+  return `${pick.note}<div class="tablewrap"><table class="grid" aria-label="Rows, baseline to test run"><thead><tr>
+      ${selectable ? `<th class="selc stk"><input type="checkbox" id="selall" aria-label="Select all rows on this page"></th>` : ''}
+      ${d.keyColumns.map(k => `<th class="stk">${esc(k)}</th>`).join('')}
+      <th>Status</th><th>Review</th><th title="Columns that differ on this row">Changed columns</th><th>Linked data</th>
       ${idx.map(i => { const c = d.columns[i]; return `<th class="${c.numeric ? 'num sortable' : 'sortable'} ${v.sort === c.name ? 'sorted' : ''}" data-sort="${esc(c.name)}" tabindex="0" title="${esc(c.rule)}. Click to sort${c.numeric ? ' by biggest change' : ''}." aria-sort="${v.sort === c.name ? 'descending' : 'none'}">${esc(c.name)}${v.sort === c.name ? ' ▾' : ''}</th>`; }).join('')}</tr></thead><tbody>
     ${d.rows.map(r => {
       const dup = r.status !== 'DUPLICATE' && (r.duplicate || (FV.dupKeys && FV.dupKeys.size && FV.dupKeys.has(normKey(r.key))));
       const href = hashFrom({v: 'row', f: CUR.f, k: r.rawKey});
       return `<tr class="clickable ${r.side ? 'onesided' : ''}" tabindex="0" data-row="${esc(href)}">
-      ${selectable ? `<td class="selc"><input type="checkbox" data-selk="${esc(r.rawKey)}" aria-label="Select ${esc(dispKey(r.key))}"></td>` : ''}
-      ${r.key.map(k => `<td class="key">${esc(k) || '<i class="muted">blank</i>'}</td>`).join('')}
+      ${selectable ? `<td class="selc stk"><input type="checkbox" data-selk="${esc(r.rawKey)}" aria-label="Select ${esc(dispKey(r.key))}"></td>` : ''}
+      ${r.key.map(k => `<td class="key stk">${esc(k) || '<i class="muted">blank</i>'}</td>`).join('')}
       <td class="nowrap"><span class="badge ${r.status}">${statusTxt(r.status)}</span>${dup ? ' <span class="badge DUPLICATE" title="This key has several rows in the source; only the first was compared">duplicate</span>' : ''}
         ${r.status === 'DIFF' ? ` <button type="button" class="whybtn" data-go="${esc(href)}">Why?</button>` : ''}</td>
       <td>${annBadge(r.annotation) || '<span class="muted small">–</span>'}</td>
+      ${changedHtml(r)}
       <td>${drillButtons(job, r)}</td>
       ${idx.map(i => r.cells ? cellHtml(r.cells[i], d.columns[i]) : sideCell(r, d.columns[i])).join('')}</tr>`;
     }).join('')}
-    </tbody></table></div>${d.truncated ? '<p class="muted small">Detail rows were capped; counts above are exact.</p>' : ''}`;
+    </tbody></table></div>${d.truncated ? '<p class="muted small">Detail rows were capped (memory cap): rows not kept are not listed here; counts above are exact.</p>' : ''}`;
+}
+
+/** Wide feeds: at most this many value columns in the grid by default (the most-mismatched ones that differ here). */
+const GRID_COL_CAP = 30;
+
+/**
+ * Value columns to show in the grid. v.cols: '' = columns that differ in the rows on this page, the GRID_COL_CAP with
+ * most mismatches first (plus the sort column); 'diff' = every column that differs here; 'all' = every column. v.cf
+ * filters by name. Returns {idx, note} with a note and controls when columns were left out.
+ */
+function gridColumns(d, v) {
+  let idx = d.columns.map((c, i) => i);
+  const mism = new Map(((FV.sum && FV.sum.columns) || []).map(c => [c.column, +c.mismatches || 0]));
+  const diffRows = d.rows.filter(r => r.cells);
+  let differing = idx;
+  if (v.tab !== 'equal' && diffRows.length) {
+    differing = idx.filter(i => diffRows.some(r => r.cells[i] && r.cells[i].m) || d.columns[i].name === v.sort);
+    if (!differing.length) differing = idx;
+  }
+  if (v.cols !== 'all' && v.tab !== 'equal') idx = differing;
+  if (v.cf) { const q = v.cf.toLowerCase(); idx = idx.filter(i => d.columns[i].name.toLowerCase().includes(q)); }
+  const before = idx.length;
+  if (!v.cols && !v.cf && idx.length > GRID_COL_CAP) {
+    const ranked = [...idx].sort((a, b) => (d.columns[b].name === v.sort) - (d.columns[a].name === v.sort)
+      || (mism.get(d.columns[b].name) || 0) - (mism.get(d.columns[a].name) || 0) || a - b);
+    const keep = new Set(ranked.slice(0, GRID_COL_CAP));
+    idx = idx.filter(i => keep.has(i));
+  }
+  const capped = idx.length < before;
+  const note = d.columns.length > GRID_COL_CAP || v.cf || capped ? `<div class="row center small colpick" id="colpick" style="margin:0 0 6px">
+      <span>${capped ? `Showing the <b>${fmtInt(idx.length)}</b> of ${fmtInt(before)} differing columns with most mismatches.` : `Showing ${fmtInt(idx.length)} of ${fmtInt(d.columns.length)} columns.`}</span>
+      <label class="f inline">Columns <select id="f-colset">
+        <option value="" ${!v.cols ? 'selected' : ''}>differing here, top ${GRID_COL_CAP} by mismatches</option>
+        <option value="diff" ${v.cols === 'diff' ? 'selected' : ''}>all differing here (${fmtInt(differing.length)})</option>
+        <option value="all" ${v.cols === 'all' ? 'selected' : ''}>all columns (${fmtInt(d.columns.length)})</option></select></label>
+      <label class="f inline">Column name <input type="text" id="f-cf" value="${esc(v.cf || '')}" placeholder="filter" size="12"></label></div>` : '';
+  return {idx, note};
+}
+
+/** Key columns (and the select box) stay visible while the grid scrolls sideways: sticky with cumulative offsets. */
+function stickKeys(table) {
+  if (!table) return;
+  const hs = $$('thead th.stk', table);
+  let left = 0;
+  const lefts = hs.map(th => { const l = left; left += th.offsetWidth; return l; });
+  hs.forEach((th, i) => { th.style.left = lefts[i] + 'px'; });
+  $$('tbody tr', table).forEach(tr => $$('td.stk', tr).forEach((td, i) => { td.style.left = (lefts[i] || 0) + 'px'; }));
+  if (hs.length) hs[hs.length - 1].classList.add('stk-last');
+  $$('tbody tr', table).forEach(tr => { const c = $$('td.stk', tr); if (c.length) c[c.length - 1].classList.add('stk-last'); });
 }
 
 function groupsTable(job, d, grouping) {

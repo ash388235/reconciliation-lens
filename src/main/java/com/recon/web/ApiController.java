@@ -119,6 +119,24 @@ public class ApiController {
         return jobInfo(jobs.get(id), true);
     }
 
+    /**
+     * Cancel a queued or running reconciliation (ANALYST: own jobs; ADMIN: any). It ends as CANCELLED; a running diff
+     * stops at its next step.
+     */
+    @PostMapping("/jobs/{id}/cancel")
+    public Map<String, Object> cancelJob(@PathVariable String id) {
+        ReconJob j = jobs.cancel(id, user.name(), user.has(com.recon.security.Roles.ADMIN));
+        audit.record("JOB_CANCELLED", id, Map.of("name", String.valueOf(j.setup.name), "runBy", String.valueOf(j.runBy),
+                "status", j.status.name()));
+        return jobInfo(j, false);
+    }
+
+    /** Run the setup of a finished, failed, interrupted or cancelled reconciliation again, as a new job. */
+    @PostMapping("/jobs/{id}/rerun")
+    public Map<String, Object> rerunJob(@PathVariable String id) {
+        return jobInfo(jobs.rerun(id, user.name()), false);
+    }
+
     /** Delete a finished reconciliation from memory and from the result store. */
     @DeleteMapping("/jobs/{id}")
     public Map<String, Object> deleteJob(@PathVariable String id) throws IOException {

@@ -7,11 +7,11 @@ running servers and check what a user sees, plus a few API calls to verify what 
 
 ```bash
 mvn -q -DskipTests package
-src/test/e2e/start-servers.sh            # 8081: security off; 8086: basic login + four-eyes (users below)
+src/test/e2e/start-servers.sh            # 8081: security off; 8086: basic login + four-eyes (users below); 8087: detail rows capped at 5
 node src/test/e2e/run-all.js             # all scenarios; or: run-all.js ui | run-all.js security
 ```
 
-Environment: `RECON_URL` (default `http://localhost:8081`), `RECON_SEC_URL` (default `http://localhost:8086`),
+Environment: `RECON_URL` (default `http://localhost:8081`), `RECON_SEC_URL` (default `http://localhost:8086`), `RECON_CAP_URL` (default `http://localhost:8087`),
 `PLAYWRIGHT_PATH` (path of the `playwright` package, default `/opt/node22/lib/node_modules/playwright`),
 `CHROME_PATH` (default `/usr/bin/google-chrome` if present, else Playwright's Chromium), `SHOT_DIR` (screenshots
 and `results.json`, default `/tmp/recon-e2e`). Exit code 1 if any scenario fails; a failing scenario leaves a

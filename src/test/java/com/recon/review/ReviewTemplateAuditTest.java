@@ -469,12 +469,15 @@ class ReviewTemplateAuditTest {
             assertNotNull(causes, "Causes sheet");
             List<String> ch = new ArrayList<>();
             causes.getRow(0).forEach(c -> ch.add(c.getStringCellValue()));
-            assertEquals(List.of("scope", "linked dataset", "driver id", "kind", "cause", "rows", "measure", "measure delta", "share of change %",
+            assertEquals(List.of("scope", "linked dataset", "driver id", "kind", "cause", "rows", "measure", "measure delta", "share of gross change %",
                     "review", "unexplained rows", "rows with issues"), ch);
             boolean whole = false, p3 = false;
             for (var row : causes) {
                 if (row.getRowNum() == 0) continue;
                 String scope = row.getCell(0).getStringCellValue(), driver = row.getCell(2).getStringCellValue();
+                var share = row.getCell(8);
+                if (share != null && share.getCellType() == org.apache.poi.ss.usermodel.CellType.NUMERIC)
+                    assertTrue(share.getNumericCellValue() >= 0 && share.getNumericCellValue() <= 100, "share of the gross change: " + share);
                 if (scope.equals("Whole feed") && driver.equals("REF:collateral/COL0013")) {
                     whole = true;
                     assertEquals(3, (int) row.getCell(5).getNumericCellValue());

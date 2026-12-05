@@ -70,7 +70,7 @@ class CliRunnerTest {
         assertTrue(Files.exists(out.resolve("portfolio.xlsx")));
         assertTrue(Files.exists(out.resolve("trades.xlsx")));
         String s = Files.readString(out.resolve("summary.json"));
-        assertTrue(s.contains("\"verdict\" : \"FAIL_UNEXPLAINED\"") && s.contains("\"runBy\" : \"ci\""), s);
+        assertTrue(s.contains("\"verdict\" : \"FAIL_UNEXPLAINED\"") && s.contains("\"runBy\" : \"ci (via CLI"), s);
     }
 
     @Test

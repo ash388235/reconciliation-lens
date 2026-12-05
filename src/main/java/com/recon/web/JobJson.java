@@ -28,6 +28,8 @@ public class JobJson {
         m.put("started", j.started == null ? null : j.started.toString());
         m.put("finished", j.finished == null ? null : j.finished.toString());
         m.put("runBy", j.runBy);
+        if (!j.runIdentities.isEmpty()) m.put("runIdentities", j.runIdentities);
+        if (j.cancelledBy != null) m.put("cancelledBy", j.cancelledBy);
         m.put("appVersion", j.appVersion);
         m.put("template", j.setup.template);
         m.put("templateVersion", j.setup.templateVersion);

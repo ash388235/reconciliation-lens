@@ -56,11 +56,18 @@ public class JobRepository {
         public String heartbeat;
         public String node;
         public String runBy;
+        public List<String> runIdentities;
+        public String cancelledBy;
         public String appVersion;
         public String started;
         public ReconSetup setup;
         public List<String> log;
         public Map<String, ReconJob.FeedState> feeds;
+    }
+
+    /** Deep copy of a setup (to run it again as a new job). */
+    public ReconSetup copySetup(ReconSetup s) {
+        return json.readValue(json.writeValueAsBytes(s), ReconSetup.class);
     }
 
     static String resultName(String feedId) { return "results/" + feedId + ".diff.gz"; }
@@ -83,6 +90,8 @@ public class JobRepository {
         m.heartbeat = Instant.now().toString();
         m.node = node;
         m.runBy = job.runBy;
+        m.runIdentities = job.runIdentities.isEmpty() ? null : new ArrayList<>(job.runIdentities);
+        m.cancelledBy = job.cancelledBy;
         m.appVersion = job.appVersion;
         m.started = job.started == null ? null : job.started.toString();
         m.setup = job.setup;
@@ -94,7 +103,7 @@ public class JobRepository {
         }
         byte[] bytes = json.writeValueAsBytes(m);
         synchronized (locks.computeIfAbsent(job.id, k -> new Object())) {
-            boolean terminal = status == ReconJob.Status.DONE || status == ReconJob.Status.FAILED;
+            boolean terminal = status == ReconJob.Status.DONE || status == ReconJob.Status.FAILED || status == ReconJob.Status.CANCELLED;
             if (!terminal && job.finished != null) return;      // a late heartbeat must not overwrite the final state
             try (OutputStream o = store.create(job.id, META)) {
                 o.write(bytes);
@@ -152,16 +161,23 @@ public class JobRepository {
         j.message = m.message;
         j.error = m.error;
         j.runBy = m.runBy;
+        if (m.runIdentities != null) j.runIdentities.addAll(m.runIdentities);
+        j.cancelledBy = m.cancelledBy;
         j.appVersion = m.appVersion;
         j.started = m.started == null ? null : Instant.parse(m.started);
         if (m.log != null) j.log.addAll(m.log);
         if (m.feeds != null) j.feeds.putAll(m.feeds);
         j.loader = this::loadResult;
         heartbeats.put(j.id, m.heartbeat == null ? Instant.EPOCH : Instant.parse(m.heartbeat));
+        nodes.put(j.id, m.node == null ? "" : m.node);
         return j;
     }
 
     private final Map<String, Instant> heartbeats = new ConcurrentHashMap<>();
+    private final Map<String, String> nodes = new ConcurrentHashMap<>();
+
+    /** Node that last wrote job.json of a job (from the last load). */
+    public String node(String jobId) { return nodes.getOrDefault(jobId, ""); }
 
     /** Heartbeat recorded in the last loaded job.json of a job. */
     public Instant heartbeat(String jobId) { return heartbeats.getOrDefault(jobId, Instant.EPOCH); }

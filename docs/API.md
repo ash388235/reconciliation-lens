@@ -86,22 +86,44 @@ Full form.
 
 | Field | Short | Full | |
 |---|---|---|---|
-| `id, name, status, message, error` | x | x | status `QUEUED` \| `RUNNING` \| `DONE` \| `FAILED` |
+| `id, name, status, message, error` | x | x | status `QUEUED` \| `RUNNING` \| `DONE` \| `FAILED` \| `CANCELLED`. A job interrupted by a restart is `FAILED` with error *Interrupted (server restarted) — run again* (see below) |
 | `created, started, finished` | x | x | ISO-8601 (null until known) |
-| `runBy` | x | x | who started it |
+| `runBy` | x | x | who started it; CLI runs: `alice (via CLI as builder, CI user octo)` |
+| `runIdentities` | x | x | CLI runs: every identity behind the run (`--user`, OS user, CI user); the four-eyes check treats each as the runner |
+| `cancelledBy` | x | x | who cancelled it (status `CANCELLED`) |
 | `appVersion` | x | x | version that ran it |
 | `template, templateVersion` | x | x | set for template runs, else null |
 | `feeds[]` | x | x | `id, name, keyColumns, status` (`MATCH`/`DIFF`/`ON_DEMAND`; an on-demand feed whose diffed rows all match is `ON_DEMAND`, never `MATCH`), on-demand info (`onDemand, diffedValues, diffedCount`) |
 | `feeds[].baseline`, `feeds[].testrun` | | x | SourceInfo: `ref, location, fileName, bytes, modified` (epoch ms), `modifiedAt` (ISO), `sha256` (hex, null if checksums are off) |
 | `feeds[].summary` | | x (DONE) | feed summary (section 4) including `review` |
 | `links[]` | x | x | links of the setup |
-| `review` | | x (DONE) | `{rowsWithIssues, unexplained, signoff}` over all feeds |
+| `review` | | x (DONE) | `{rowsWithIssues, unexplained, rowsNotKept, notKeptUnexplained, signoff}` over all feeds |
 | `signoff` | with `withSignoff=true` | | `{state, by, at, comment}` |
 | `setup` | | x | the full setup used (every column rule), for reproducibility |
 | `log` | | x | progress log lines |
 
 ### DELETE /api/jobs/{id}
 Role ADMIN. Removes the job and its review log from the result store; audit event `JOB_DELETED` is kept.
+
+### POST /api/jobs/{id}/cancel
+Cancels a `QUEUED` or `RUNNING` job. Role ANALYST for jobs you started (any of `runBy` / `runIdentities`), ADMIN for any
+job (403 otherwise). A queued job leaves the queue at once; a running one is interrupted and stops at its next step.
+Both end as `CANCELLED` (`error`: *Cancelled by NAME*, `cancelledBy`), persisted, audit event `JOB_CANCELLED`. 400 if
+the job already finished or runs on another server (cancel it there). Returns the job (short form).
+
+### POST /api/jobs/{id}/rerun
+Role ANALYST. Runs the setup of a finished, failed (e.g. interrupted) or cancelled job again as a **new** job; returns
+it (short form). The UI offers it as **Run again** on a failed / cancelled run.
+
+### Interrupted jobs (restart, task death)
+Each server takes a lock on `<recon.work-dir>/node.lock` and a stable node id (`recon.node-id`, default host + work dir).
+At startup (not in `--cli` mode) it looks at every stored job still `QUEUED` / `RUNNING` that this node owned, or whose
+heartbeat is older than `recon.job-stale-seconds` (its server died): a `QUEUED` job (it never started) is **queued
+again** if its inputs are still available; a `RUNNING` job (or a queued one whose inputs are gone) is recorded as
+`FAILED` with *Interrupted (server restarted) — run again* (audit `JOB_FINISHED`). A job of another server whose
+heartbeat goes stale later is recorded the same way when it is next read. Partition scratch left in
+`<work-dir>/tmp` is deleted at startup (only by the process holding the lock). Jobs run at most
+`recon.max-concurrent-jobs` (default 2) at a time per server; the rest wait as `QUEUED`.
 
 ---
 
@@ -147,17 +169,22 @@ Scoped only: `groups` (display values, first 200), `groupsTotal`.
 | Field | |
 |---|---|
 | `EXPECTED, EXPLAINED, DEFECT, OPEN, UNREVIEWED` | rows with issues by effective review status |
-| `rowsWithIssues` | rows with a value difference, on one side only, or with a duplicate key (stored rows) |
+| `rowsWithIssues` | rows with a value difference, on one side only, or with a duplicate key: the **exact** engine count, including rows not kept as detail rows |
 | `explained` | rows whose effective status is EXPECTED or EXPLAINED |
-| `unexplained` | `rowsWithIssues - explained`; the one definition used by the UI, `/explain` reconciliation and the CLI |
-| `unexplainedDeltas` | `{column: "B-A sum"}` over unexplained rows, for columns whose rollup is SUM (ratio columns are left out) |
-| `truncated` | detail rows were capped, counts cover stored rows only |
+| `unexplained` | `rowsWithIssues - explained`; the one definition used by the UI, `/explain` reconciliation and the CLI. Rows not kept count as unexplained unless a FEED review (EXPECTED / EXPLAINED) covers them |
+| `unexplainedDeltas` | `{column: "B-A sum"}` over unexplained rows, for columns whose rollup is SUM (ratio columns are left out). With rows not kept: the kept unexplained rows plus `notKeptDeltas` (exact total change minus the change of the kept rows) |
+| `truncated` | some rows with issues (or, whole feed, detail rows) were not kept |
+| `rowsKept` | rows with issues kept as detail rows (reviewable row by row) |
+| `rowsNotKept` | rows with issues counted by the engine but not kept (heap budget `recon.engine.detail-memory-fraction` or `recon.engine.max-detail-rows`); they cannot be reviewed row by row |
+| `notKeptUnexplained` | `rowsNotKept`, or 0 when a FEED review EXPECTED / EXPLAINED covers them |
+| `notKeptCoveredBy` | `FEED` when a whole-feed review covers the rows not kept, else null |
+| `notKeptDeltas` | `{column: "B-A"}` of the rows not kept: exact column total change minus the kept rows' change |
 | `feedAnnotation` | FEED-level annotation (Effective, see section 5) or null |
 | `schema[]` | whole feed only: schema changes `{column, change (MISSING_IN_TEST_RUN \| NEW_IN_TEST_RUN), severity (ERROR \| WARNING), counted, explained, annotation}`. A compared column missing from the test run (dropped, or renamed: one missing + one new) is always `counted`; a new column only with `newColumns: ERROR` |
 | `schemaIssues`, `schemaUnexplained` | counted schema changes, and those not reviewed EXPECTED / EXPLAINED. They are included in `rowsWithIssues` / `unexplained` (so a run with a vanished column is never "no differences") |
 
-`GET /api/jobs/{id}/review` (and the job's `review`) also has `schemaIssues`, `schemaUnexplained` and `defects` (issues
-reviewed DEFECT) over all feeds.
+`GET /api/jobs/{id}/review` (and the job's `review`) also has `schemaIssues`, `schemaUnexplained`, `defects` (issues
+reviewed DEFECT), `rowsNotKept` and `notKeptUnexplained` over all feeds.
 
 ### GET|POST /api/jobs/{id}/rows
 Params: `feed`, `tab` (`compare` default, `issues`, `onlyA`, `onlyB`, `dups`, `groups`), scope parameters,
@@ -239,6 +266,7 @@ on-demand info.
 | `scope` | `rowsA, rowsB, withDiffs, onlyA, onlyB` of the linked rows in scope (or `rows`) |
 | `totals` | `{column: {a, b, delta}}` |
 | `drivers[]` | see below, ordered by |measureDelta| |
+| `grossDelta`, `shareBasis` | sum of \|measureDelta\| over the drivers, and `GROSS`: every `sharePct` is of this gross change |
 | `rowsWithIssues` | linked rows with issues in scope |
 | `reconciliation` | present whenever the measure exists on both feeds (row, rows and **whole feed**) |
 
@@ -246,7 +274,9 @@ on-demand info.
 B total - A total of the parent feed), `explainedDelta` (sum of driver deltas), `unexplained` (parent -
 explained), `explainedPct`, and review: `reviewedDelta` (parent - the change of parent rows still unexplained;
 a parent row explained via its children counts), `unreviewedDelta` (parent - reviewed), `reviewedPct`,
-`childReviewedDelta` (sum over child rows reviewed EXPECTED / EXPLAINED).
+`childReviewedDelta` (sum over child rows reviewed EXPECTED / EXPLAINED). Whole feed with rows not kept (memory cap):
+`notKeptRows`, `notKeptDelta` (their exact change: total change minus the kept rows), counted in `unreviewedDelta`
+unless a FEED review explains them.
 
 Driver:
 
@@ -258,6 +288,7 @@ Driver:
 | `count` | rows in the bucket |
 | `deltas` | `{column: sum of B-A}` |
 | `measureDelta` | delta of the ranking measure |
+| `sharePct` | share of the gross change: \|measureDelta\| / `grossDelta` × 100 (0–100, one decimal). Causes can offset each other, so a share of the net change could be thousands of %; the UI and the Excel *Causes* sheet use this same number |
 | `ownColumns[]` | `{column, count}`: the rows' own changed columns in this bucket (REFERENCE_CHANGE buckets group by root cause only) |
 | `from`, `to` | MOVED only: link group value in A and in B (display) |
 | `rootCauses[]` | REFERENCE_CHANGE / MIXED: `{id, feed, feedName, key, rawKey}` of each root-cause row (annotate with type CAUSE) |
@@ -283,7 +314,7 @@ SHA-256, the sign-off state, by, at, comment and history, review counts and unex
 types and unparseable counts; Differences and Only-in sheets with `status, review, review via, comment, ticket,
 reviewed by, reviewed at, rule, root cause / driver, driver id` per row (duplicate-key rows included; aggregate rows
 explained by their linked rows say *Explained by linked …* with driver id `LINKED:<feed>`); a **Causes** sheet
-(`scope, linked dataset, driver id, kind, cause, rows, measure, measure delta, share of change %, review, unexplained
+(`scope, linked dataset, driver id, kind, cause, rows, measure, measure delta, share of gross change %, review, unexplained
 rows, rows with issues`): for a feed with linked detail rows the drivers of the whole feed (or exported scope) and of
 each changed row (up to 500), otherwise the feed's rows grouped by driver; a **Schema Changes** sheet (and a *Schema
 changes* block on the Summary sheet) when columns are missing from / new in the test run, with their review; Duplicate
@@ -355,7 +386,9 @@ Params: `feed`, `key`, `type`, `current` (true: only the latest per target). Res
 `{jobId, annotations: [events newest first], locked}`.
 
 ### GET /api/jobs/{id}/review
-`{rowsWithIssues, unexplained, feeds: {feedId: summary.review}, signoff: {state, by, at, comment}}`.
+`{rowsWithIssues, unexplained, schemaIssues, schemaUnexplained, defects, rowsNotKept, notKeptUnexplained,
+feeds: {feedId: summary.review}, signoff: {state, by, at, comment}}`. The SIGNOFF audit event records
+`rowsNotKept` / `notKeptUnexplained` when rows were not kept.
 
 ### POST /api/jobs/{id}/signoff
 Role APPROVER. Body `{decision: "APPROVED"|"REJECTED", comment}` (comment required to reject). With
@@ -505,7 +538,7 @@ afterwards, and template rules apply). Local file paths are read directly. Write
 `DIR/<feed>.xlsx` per feed.
 
 Exit codes: `0` = `MATCH`, `ALL_DIFFERENCES_EXPLAINED` (EXPECTED / EXPLAINED, e.g. by template rules) or
-`WITHIN_THRESHOLDS`; `1` = `FAIL_SCHEMA`, `FAIL_UNEXPLAINED`, `FAIL_THRESHOLD` or `FAIL_DATA_QUALITY`; `2` = `ERROR` (bad
+`WITHIN_THRESHOLDS`; `1` = `FAIL_SCHEMA`, `FAIL_DATA_QUALITY`, `FAIL_TRUNCATED`, `FAIL_UNEXPLAINED` or `FAIL_THRESHOLD`; `2` = `ERROR` (bad
 arguments, missing file, failed run).
 
 Thresholds file (all optional):
@@ -524,12 +557,23 @@ EXPLAINED fails the run with `FAIL_SCHEMA`; `true` lets it pass (verdict at best
 `allowNewColumns` (default `true`): new test-run columns are a warning (a reason line, verdict `WITHIN_THRESHOLDS`,
 never `MATCH`); `false` fails the run with `FAIL_SCHEMA` unless they are reviewed. Both: a boolean or a map by feed id.
 Schema issues are not counted against `maxUnexplainedRows` / `maxRowsWithIssues`.
+`allowTruncated` (default `false`): rows with differences that the engine counted but did **not keep** as detail rows
+(memory cap) cannot be checked against reviews or template rules, so they fail the run with `FAIL_TRUNCATED` unless a
+FEED review of the whole dataset covers them; `true` lets them pass with a reason line (verdict at best
+`WITHIN_THRESHOLDS`; they are then not counted against `maxUnexplainedRows`). A boolean or a map by feed id. Template
+rules never cover rows not kept (they compare reviewed values row by row).
 
-`summary.json`: `startedAt, finishedAt, user, appVersion, jobId, name, template, templateVersion, status, runBy,
-rowsWithIssues, unexplained, thresholds, schemaChanges[{feed, column, change, severity, counted, explained,
+`--user` is self-asserted: the OS user (`user.name`) and the first of `CI_USER`, `GITHUB_ACTOR`, `BUILD_USER`,
+`GITLAB_USER_LOGIN` are recorded too (`runBy` *alice (via CLI as builder, CI user octo)*, `runIdentities`, audit
+`JOB_SUBMITTED`), and four-eyes treats the job as run by every one of them.
+
+`summary.json`: `startedAt, finishedAt, user, runIdentities, appVersion, jobId, name, template, templateVersion, status, runBy,
+rowsWithIssues, unexplained, rowsNotKept, notKeptUnexplained, thresholds, schemaChanges[{feed, column, change, severity, counted, explained,
 annotation}], feeds[{id, name, onDemand, partial?, status, summary, review}], reasons[], failures[], verdict, exitCode,
 error?`. Verdicts: `MATCH` (no differences and no schema change), `ALL_DIFFERENCES_EXPLAINED`, `WITHIN_THRESHOLDS`
 (unexplained differences within the thresholds, an allowed schema change or a new-column warning; a reason line says
 so) → exit 0; `FAIL_SCHEMA` (a compared column missing from the test run, or a new column with
-`allowNewColumns: false`, not reviewed), `FAIL_DATA_QUALITY`, `FAIL_UNEXPLAINED`, `FAIL_THRESHOLD` → exit 1
-(`failures[]` lists every failed check; the verdict is the first, in this order); `ERROR` → exit 2.
+`allowNewColumns: false`, not reviewed), `FAIL_DATA_QUALITY`, `FAIL_TRUNCATED` (rows with differences not kept
+for review, see `allowTruncated`), `FAIL_UNEXPLAINED`, `FAIL_THRESHOLD` → exit 1 (`failures[]` lists every failed
+check; the verdict is the first, in this order: a broken schema or unreadable data makes everything else meaningless;
+rows nobody could look at are worse than rows somebody could have reviewed; thresholds come last); `ERROR` → exit 2.

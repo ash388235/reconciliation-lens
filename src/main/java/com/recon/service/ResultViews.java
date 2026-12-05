@@ -32,10 +32,86 @@ public final class ResultViews {
         return part.multiply(BigDecimal.valueOf(100)).divide(whole, 2, RoundingMode.HALF_UP).stripTrailingZeros().toPlainString();
     }
 
+    /**
+     * Share of a cause in the gross change: |part| / sum of |all causes| in %, 0..100 (null when nothing moved).
+     * Used for every "share of change" (UI and Excel): with causes that offset each other a share of the net change
+     * can be thousands of % and means nothing.
+     */
+    public static String shareOfGross(BigDecimal part, BigDecimal gross) {
+        if (part == null || gross == null || gross.signum() == 0) return null;
+        return part.abs().multiply(BigDecimal.valueOf(100)).divide(gross.abs(), 1, RoundingMode.HALF_UP).stripTrailingZeros().toPlainString();
+    }
+
     /** Scope of a view: a whole feed, or the rows of one grouping (link) having one of the given values. */
     public record Scope(int grouping, Set<String> groups, boolean byKey) {
         public static final Scope ALL = new Scope(-1, null, false);
         public boolean all() { return groups == null; }
+    }
+
+    /** Rows with issues in a scope that were counted but not kept as detail rows, and their net change per column. */
+    public record NotKept(long rows, Map<String, BigDecimal> deltas) {}
+
+    /**
+     * Rows with issues not kept by the engine (memory / row cap) in a scope: exact engine counts (whole feed, or the
+     * group statistics of a link scope) minus the kept rows with issues; their change per summable column is the exact
+     * total change minus the change of the kept rows with issues. Empty when nothing was dropped (or for key scopes).
+     */
+    public static NotKept notKept(ResultIndex ix, Scope sc, List<Entry> keptIssues) {
+        DiffResult r = ix.result();
+        if (!r.issuesTruncated() || (!sc.all() && sc.byKey())) return new NotKept(0, Map.of());
+        if (sc.all()) {
+            // independent of reviews: computed once per loaded result
+            synchronized (NOT_KEPT) {
+                NotKept c = NOT_KEPT.get(r);
+                if (c != null) return c;
+            }
+            NotKept c = computeNotKept(ix, sc, keptIssues);
+            synchronized (NOT_KEPT) { NOT_KEPT.put(r, c); }
+            return c;
+        }
+        return computeNotKept(ix, sc, keptIssues);
+    }
+
+    private static final Map<DiffResult, NotKept> NOT_KEPT = new WeakHashMap<>();
+
+    private static NotKept computeNotKept(ResultIndex ix, Scope sc, List<Entry> keptIssues) {
+        DiffResult r = ix.result();
+        long exact;
+        BigDecimal[] tA, tB;
+        int n = r.compareColumns.size();
+        if (sc.all()) {
+            exact = r.matchedWithDiffs + r.onlyInA + r.onlyInB;
+            tA = r.totalsA;
+            tB = r.totalsB;
+        } else {
+            exact = 0;
+            tA = new BigDecimal[n];
+            tB = new BigDecimal[n];
+            for (String v : sc.groups()) {
+                DiffResult.GroupStats g = sc.grouping() < 0 || sc.grouping() >= r.groups.size() ? null : r.groups.get(sc.grouping()).get(v);
+                if (g == null) continue;
+                exact += g.withDiffs + g.onlyA + g.onlyB;
+                for (int i = 0; i < n; i++) {
+                    if (g.totalsA[i] != null) tA[i] = tA[i] == null ? g.totalsA[i] : tA[i].add(g.totalsA[i]);
+                    if (g.totalsB[i] != null) tB[i] = tB[i] == null ? g.totalsB[i] : tB[i].add(g.totalsB[i]);
+                }
+            }
+        }
+        long kept = keptIssues.stream().filter(e -> !e.duplicate() || e.kind() != Kind.EQUAL).count();
+        long rows = Math.max(0, exact - kept);
+        if (rows == 0) return new NotKept(0, Map.of());
+        Map<String, BigDecimal> d = new LinkedHashMap<>();
+        for (int i = 0; i < n; i++) {
+            if (!r.hasTotal(i) || i >= tA.length) continue;
+            String col = r.compareColumns.get(i);
+            BigDecimal t = (tB[i] == null ? BigDecimal.ZERO : tB[i]).subtract(tA[i] == null ? BigDecimal.ZERO : tA[i]);
+            for (Entry e : keptIssues) {
+                BigDecimal x = ix.delta(e, col);
+                if (x != null) t = t.subtract(x);
+            }
+            if (t.signum() != 0) d.put(col, t);
+        }
+        return new NotKept(rows, d);
     }
 
     // ------------------------------------------------------------------ summary

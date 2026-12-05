@@ -192,10 +192,14 @@ public final class ReviewSnapshot {
             by.put("UNREVIEWED", 0L);
         }
 
-        public void add(Effective e) {
-            issues++;
-            by.merge(e == null ? "UNREVIEWED" : e.status(), 1L, Long::sum);
-            if (e == null || !e.explained()) unexplained++;
+        public void add(Effective e) { add(e, 1); }
+
+        /** n rows with the same effective review (e.g. rows not kept as detail rows, covered only by a FEED review). */
+        public void add(Effective e, long n) {
+            if (n <= 0) return;
+            issues += n;
+            by.merge(e == null ? "UNREVIEWED" : e.status(), n, Long::sum);
+            if (e == null || !e.explained()) unexplained += n;
         }
 
         public long unexplained() { return unexplained; }

@@ -7,6 +7,7 @@ const {chromium} = require(PW);
 
 const BASE = (process.env.RECON_URL || 'http://localhost:8081').replace(/\/$/, '');
 const SEC_BASE = (process.env.RECON_SEC_URL || 'http://localhost:8086').replace(/\/$/, '');
+const CAP_BASE = (process.env.RECON_CAP_URL || 'http://localhost:8087').replace(/\/$/, '');
 const SHOTS = process.env.SHOT_DIR || '/tmp/recon-e2e';
 fs.mkdirSync(SHOTS, {recursive: true});
 
@@ -48,7 +49,7 @@ async function api(base, p, opts = {}) {
 async function waitJob(base, id, opts = {}) {
   for (let i = 0; i < 120; i++) {
     const j = await api(base, '/jobs/' + id, opts);
-    if (j.status === 'DONE' || j.status === 'FAILED') return j;
+    if (j.status === 'DONE' || j.status === 'FAILED' || j.status === 'CANCELLED') return j;
     await new Promise(r => setTimeout(r, 500));
   }
   throw new Error('job ' + id + ' did not finish');
@@ -83,4 +84,4 @@ async function finish() {
   process.exitCode = failed.length ? 1 : 0;
 }
 
-module.exports = {BASE, SEC_BASE, SHOTS, newPage, api, waitJob, assert, scenario, finish};
+module.exports = {BASE, SEC_BASE, CAP_BASE, SHOTS, newPage, api, waitJob, assert, scenario, finish};

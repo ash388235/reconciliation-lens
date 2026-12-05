@@ -22,6 +22,7 @@ public class JobAuditListener implements JobService.JobListener {
         Map<String, Object> d = new LinkedHashMap<>();
         d.put("name", job.setup.name);
         d.put("appVersion", job.appVersion);
+        if (!job.runIdentities.isEmpty()) d.put("runIdentities", job.runIdentities);
         if (job.setup.template != null) {
             d.put("template", job.setup.template);
             d.put("templateVersion", job.setup.templateVersion);
@@ -35,6 +36,7 @@ public class JobAuditListener implements JobService.JobListener {
         Map<String, Object> d = new LinkedHashMap<>();
         d.put("status", job.status.name());
         if (job.error != null) d.put("error", job.error);
+        if (job.cancelledBy != null) d.put("cancelledBy", job.cancelledBy);
         d.put("started", job.started == null ? null : job.started.toString());
         d.put("finished", job.finished == null ? null : job.finished.toString());
         Map<String, Object> feeds = new LinkedHashMap<>();

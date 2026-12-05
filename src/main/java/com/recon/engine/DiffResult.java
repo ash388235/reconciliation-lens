@@ -78,6 +78,20 @@ public class DiffResult {
 
     public int groupingIndex(String name) { return groupingNames.indexOf(name); }
 
+    /** True when some rows with differences (changed, removed or added) were not kept as detail rows. */
+    public boolean issuesTruncated() {
+        return issuesNotKept() > 0;
+    }
+
+    /**
+     * Rows with differences (changed, removed, added) that the engine counted but did not keep as detail rows
+     * (memory / row cap). They cannot be reviewed row by row; counts and totals still include them.
+     */
+    public long issuesNotKept() {
+        return Math.max(0, matchedWithDiffs - diffRows.size()) + Math.max(0, onlyInA - onlyARows.size())
+                + Math.max(0, onlyInB - onlyBRows.size());
+    }
+
     public int partitions;
     public int threads;
     public long elapsedMs;

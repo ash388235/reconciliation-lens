@@ -27,8 +27,8 @@ A systemd unit is in `deploy/systemd/recon.service`.
 **Kubernetes / any cloud**: `deploy/k8s/recon.yaml` (stateless pods, results in S3, OIDC login, health probes).
 
 **Headless / CI**: `bin/recon.sh --cli --setup=my-recon.json --out=out/` exits 0 (`MATCH`,
-`ALL_DIFFERENCES_EXPLAINED` or `WITHIN_THRESHOLDS`), 1 (`FAIL_SCHEMA`, `FAIL_DATA_QUALITY`, `FAIL_UNEXPLAINED`,
-`FAIL_THRESHOLD`) or 2 (`ERROR`). See "CLI / CI gating" below.
+`ALL_DIFFERENCES_EXPLAINED` or `WITHIN_THRESHOLDS`), 1 (`FAIL_SCHEMA`, `FAIL_DATA_QUALITY`, `FAIL_TRUNCATED`,
+`FAIL_UNEXPLAINED`, `FAIL_THRESHOLD`) or 2 (`ERROR`). See "CLI / CI gating" below.
 
 Settings can be given in `config/application.properties`, as `--recon.x=y` arguments, or as environment
 variables (`RECON_RESULT_STORE`, `RECON_SECURITY_MODE`, ...). See "Settings" below.
@@ -98,7 +98,10 @@ The diff engine (`com.recon.engine`) has no Spring dependency and never holds a 
    (`recon.engine.partition-target-mb`, default 32 MB of input per partition);
 2. partitions are diffed **in parallel** (one partition in memory per thread);
 3. partial results are merged: counts, column stats and totals are exact; detail rows are kept up to
-   `recon.engine.max-detail-rows` (default 1,000,000 per category).
+   `recon.engine.max-detail-rows` (default 1,000,000 per category) and a heap budget
+   (`recon.engine.detail-memory-fraction`, 25% of heap). Rows with differences that are **not kept** cannot be
+   reviewed row by row: they count as unexplained (UI, sign-off, Excel, CLI `FAIL_TRUNCATED`) unless the whole dataset
+   is reviewed, and the UI says so.
 
 Measured on a 4-core container: 2,000,000 vs 1,998,000 rows (13 columns, 190 MB each) in **14 s**.
 10M rows is roughly linear (about a minute on 4 cores, faster with more).
@@ -123,6 +126,10 @@ See **docs/SIZING.md** for measured throughput and ECS / pod sizing.
 | `recon.engine.threads` | 0 (auto) | diff threads |
 | `recon.engine.max-detail-rows` | 1000000 | detail rows kept per category |
 | `recon.engine.max-equal-rows` | 200000 | fully matching rows kept for the "all keys" view |
+| `recon.engine.detail-memory-fraction` | 0.25 | heap share for kept detail rows per feed (wide feeds hit this first) |
+| `recon.max-concurrent-jobs` | 2 | reconciliations running at once per server; more wait as QUEUED |
+| `recon.node-id` | host + work dir | stable server id: jobs it left QUEUED / RUNNING are recovered at its restart |
+| `recon.job-stale-seconds` | 120 | a job whose server has not written its status for this long is recorded as interrupted |
 | `recon.max-jobs` | 20 | reconciliations whose results stay loaded in memory (default for `recon.job-cache-size`) |
 | `recon.result-store` | `<work-dir>/results` | where finished jobs are saved: directory (local / NAS) or `s3://bucket/prefix` |
 | `recon.source-index` | `partitions` | keep key-hash partitions of the inputs for fast source-row lookups (`none` = re-read the files) |
@@ -164,6 +171,8 @@ The full contract (every parameter and response field) is in [docs/API.md](docs/
 | GET | `/api/jobs/{id}/review` | unexplained differences per feed, sign-off state |
 | GET/POST | `/api/jobs/{id}/signoff` | approve / reject (optional four-eyes) |
 | DELETE | `/api/jobs/{id}` | delete a stored reconciliation |
+| POST | `/api/jobs/{id}/cancel` | cancel a queued / running reconciliation (own jobs; ADMIN any) |
+| POST | `/api/jobs/{id}/rerun` | run a finished / failed / cancelled reconciliation's setup again |
 | GET/POST | `/api/templates`, `/api/templates/{name}`, `/{name}/versions` | versioned reconciliation templates |
 | POST | `/api/templates/{name}/run` | run a template on new inputs (`{date}` placeholders) |
 | GET/POST/DELETE | `/api/templates/{name}/rules` | explanation rules applied to every new run |
@@ -199,9 +208,12 @@ java -jar target/reconcile-app-0.1.0.jar --cli --setup=setup.json --source=trade
 ```
 Writes `out/summary.json` (with a `verdict`) and an Excel report per feed. Exit code 0 = `MATCH`,
 `ALL_DIFFERENCES_EXPLAINED` or `WITHIN_THRESHOLDS` (unexplained rows within `maxUnexplainedRows` etc.);
-1 = `FAIL_SCHEMA` (a compared column missing from the test run and not reviewed, unless `"allowSchemaChange": true`;
+1 = verdicts in this order of severity: `FAIL_SCHEMA` (a compared column missing from the test run and not reviewed, unless `"allowSchemaChange": true`;
 new columns only with `"allowNewColumns": false`), `FAIL_DATA_QUALITY` (duplicate keys, malformed rows, unparseable
-values, unless allowed with `"allowDataQuality"`), `FAIL_UNEXPLAINED` or `FAIL_THRESHOLD`; 2 = `ERROR`. See [docs/API.md](docs/API.md#10-cli--ci-gating).
+values, unless allowed with `"allowDataQuality"`), `FAIL_TRUNCATED` (rows with differences not kept for row-level
+review because of the memory cap, unless `"allowTruncated": true` or a whole-dataset review covers them),
+`FAIL_UNEXPLAINED` or `FAIL_THRESHOLD`; 2 = `ERROR`. `--user` is recorded together with the OS / CI user
+(`runBy` *alice (via CLI as builder)*); four-eyes treats the run as theirs too. See [docs/API.md](docs/API.md#10-cli--ci-gating).
 
 ## Security and operations
 
