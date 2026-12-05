@@ -1,0 +1,5 @@
+region|cust_id|name|city|credit_limit|balance|updated_by
+EU|C1|ACME LTD|London|50000|1200.20|svc_new
+EU|C2|Globex|Paris |75000|3400.10|svc_new
+US|C1|Initech|Dallas|20000|500.01|svc_new
+US|C3|Umbrella|Raccoon City|90000|0.00|svc_new

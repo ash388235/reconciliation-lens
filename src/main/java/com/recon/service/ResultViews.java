@@ -1,0 +1,275 @@
+package com.recon.service;
+
+import com.recon.engine.CellComparer;
+import com.recon.engine.DiffResult;
+import com.recon.service.ResultIndex.Entry;
+import com.recon.service.ResultIndex.Kind;
+
+import java.math.BigDecimal;
+import java.math.RoundingMode;
+import java.util.*;
+import java.util.function.Function;
+
+/** Turns a DiffResult into JSON-friendly summaries and filtered, sorted, paged row views. */
+public final class ResultViews {
+    private ResultViews() {}
+
+    public static String groupKey(String[] keyValues) {
+        return String.join(String.valueOf(DiffResult.SEP), keyValues);
+    }
+
+    public static String display(String group) {
+        return group == null ? null : group.replace(DiffResult.SEP, '|');
+    }
+
+    static String pct(BigDecimal a, BigDecimal b) {
+        if (a == null || b == null || a.signum() == 0) return null;
+        return b.subtract(a).multiply(BigDecimal.valueOf(100)).divide(a.abs(), 4, RoundingMode.HALF_UP).stripTrailingZeros().toPlainString();
+    }
+
+    static String pctOf(BigDecimal part, BigDecimal whole) {
+        if (whole == null || whole.signum() == 0) return null;
+        return part.multiply(BigDecimal.valueOf(100)).divide(whole, 2, RoundingMode.HALF_UP).stripTrailingZeros().toPlainString();
+    }
+
+    /** Scope of a view: a whole feed, or the rows of one grouping (link) having one of the given values. */
+    public record Scope(int grouping, Set<String> groups, boolean byKey) {
+        public static final Scope ALL = new Scope(-1, null, false);
+        boolean all() { return groups == null; }
+    }
+
+    // ------------------------------------------------------------------ summary
+    public static Map<String, Object> summary(ResultIndex ix, Scope sc) {
+        DiffResult r = ix.result();
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("feed", r.feedName);
+        m.put("baselineFile", r.baselineFile);
+        m.put("testrunFile", r.testrunFile);
+        m.put("keyColumns", r.keyColumns);
+        m.put("allowDuplicateKeys", r.allowDuplicateKeys);
+        m.put("columnsOnlyInA", r.columnsOnlyInA);
+        m.put("columnsOnlyInB", r.columnsOnlyInB);
+        m.put("columnsIgnored", r.columnsIgnored);
+        int n = r.compareColumns.size();
+        long[] mism;
+        BigDecimal[] tA, tB;
+        long rowsA, rowsB, matched, withDiffs, onlyA, onlyB, cells;
+        if (sc.all()) {
+            m.put("status", r.status());
+            rowsA = r.rowsA; rowsB = r.rowsB; matched = r.matchedKeys; withDiffs = r.matchedWithDiffs;
+            onlyA = r.onlyInA; onlyB = r.onlyInB; cells = r.cellDiffs;
+            m.put("duplicateKeysA", r.duplicateKeysA);
+            m.put("duplicateKeysB", r.duplicateKeysB);
+            m.put("partitions", r.partitions);
+            m.put("threads", r.threads);
+            m.put("elapsedMs", r.elapsedMs);
+            m.put("truncated", r.diffRowsTruncated || r.onlyATruncated || r.onlyBTruncated);
+            mism = r.mismatchesPerColumn;
+            tA = r.totalsA;
+            tB = r.totalsB;
+        } else {
+            List<Entry> rows = rows(ix, sc);
+            mism = new long[n];
+            tA = new BigDecimal[n];
+            tB = new BigDecimal[n];
+            cells = 0;
+            if (!sc.byKey()) {
+                DiffResult.GroupStats g = new DiffResult.GroupStats(n);
+                for (String v : sc.groups()) {
+                    DiffResult.GroupStats s = r.groups.get(sc.grouping()).get(v);
+                    if (s == null) continue;
+                    g.rowsA += s.rowsA; g.rowsB += s.rowsB; g.matched += s.matched; g.withDiffs += s.withDiffs;
+                    g.onlyA += s.onlyA; g.onlyB += s.onlyB;
+                    for (int i = 0; i < n; i++) { tA[i] = add(tA[i], s.totalsA[i]); tB[i] = add(tB[i], s.totalsB[i]); }
+                }
+                rowsA = g.rowsA; rowsB = g.rowsB; matched = g.matched; withDiffs = g.withDiffs; onlyA = g.onlyA; onlyB = g.onlyB;
+            } else {
+                rowsA = rowsB = matched = withDiffs = onlyA = onlyB = 0;
+                for (Entry e : rows) {
+                    if (e.kind() != Kind.ONLY_B) rowsA++;
+                    if (e.kind() != Kind.ONLY_A) rowsB++;
+                    if (e.d() != null) matched++;
+                    if (e.kind() == Kind.DIFF) withDiffs++;
+                    if (e.kind() == Kind.ONLY_A) onlyA++;
+                    if (e.kind() == Kind.ONLY_B) onlyB++;
+                    for (int i = 0; i < n; i++) if (r.numeric[i]) {
+                        tA[i] = add(tA[i], CellComparer.parse(ix.value(e, r.compareColumns.get(i), true)));
+                        tB[i] = add(tB[i], CellComparer.parse(ix.value(e, r.compareColumns.get(i), false)));
+                    }
+                }
+            }
+            for (Entry e : rows) if (e.d() != null) { for (int i : e.d().mismatch()) mism[i]++; cells += e.d().mismatch().length; }
+            m.put("groups", sc.groups().stream().map(ResultViews::display).toList());
+            boolean match = rowsA == rowsB && onlyA == 0 && onlyB == 0 && withDiffs == 0;
+            m.put("status", match ? "MATCH" : "DIFF");
+        }
+        m.put("rowsA", rowsA);
+        m.put("rowsB", rowsB);
+        m.put("rowCountDiff", rowsB - rowsA);
+        m.put("matchedKeys", matched);
+        m.put("matchedEqual", matched - withDiffs);
+        m.put("matchedWithDiffs", withDiffs);
+        m.put("onlyInA", onlyA);
+        m.put("onlyInB", onlyB);
+        m.put("cellDiffs", cells);
+        List<Map<String, Object>> cols = new ArrayList<>();
+        for (int i = 0; i < n; i++) {
+            Map<String, Object> c = new LinkedHashMap<>();
+            c.put("column", r.compareColumns.get(i));
+            c.put("rule", r.columnRules.get(i));
+            c.put("numeric", r.numeric[i]);
+            c.put("mismatches", mism[i]);
+            c.put("matchPct", matched == 0 ? 100.0 : Math.round(10000.0 * (matched - mism[i]) / matched) / 100.0);
+            if (r.numeric[i]) {
+                BigDecimal a = tA[i] == null ? BigDecimal.ZERO : tA[i], b = tB[i] == null ? BigDecimal.ZERO : tB[i];
+                c.put("totalA", CellComparer.plain(a));
+                c.put("totalB", CellComparer.plain(b));
+                c.put("totalDiff", CellComparer.plain(b.subtract(a)));
+                c.put("totalDiffPct", pct(a, b));
+            }
+            cols.add(c);
+        }
+        m.put("columns", cols);
+        return m;
+    }
+
+    private static BigDecimal add(BigDecimal a, BigDecimal b) {
+        if (b == null) return a;
+        return a == null ? b : a.add(b);
+    }
+
+    /** All stored rows in scope. */
+    static List<Entry> rows(ResultIndex ix, Scope sc) {
+        if (sc.all()) return ix.all();
+        if (sc.byKey()) {
+            List<Entry> out = new ArrayList<>();
+            for (String k : sc.groups()) { Entry e = ix.byKey(k); if (e != null) out.add(e); }
+            return out;
+        }
+        return ix.byGroups(sc.grouping(), sc.groups());
+    }
+
+    // ------------------------------------------------------------------ pages
+    public record Query(String filter, String column, String search, String sort, int page, int size) {}
+
+    public static Map<String, Object> page(ResultIndex ix, Scope sc, String tab, Query q,
+                                           Function<Entry, List<Map<String, Object>>> links) {
+        DiffResult r = ix.result();
+        List<Entry> src = rows(ix, sc);
+        List<Entry> sel = new ArrayList<>();
+        String f = q.filter() == null ? "diffs" : q.filter();
+        int col = q.column() == null || q.column().isBlank() ? -1 : r.compareColumns.indexOf(q.column());
+        String t = q.search() == null || q.search().isBlank() ? null : q.search().toLowerCase(Locale.ROOT);
+        for (Entry e : src) {
+            boolean ok = switch (tab) {
+                case "onlyA" -> e.kind() == Kind.ONLY_A;
+                case "onlyB" -> e.kind() == Kind.ONLY_B;
+                case "issues" -> e.kind() != Kind.EQUAL;
+                default -> switch (f) {
+                    case "all" -> e.d() != null;
+                    case "equal" -> e.kind() == Kind.EQUAL;
+                    default -> e.kind() == Kind.DIFF;
+                };
+            };
+            if (!ok) continue;
+            if (col >= 0 && (e.d() == null || Arrays.stream(e.d().mismatch()).noneMatch(i -> i == col))) continue;
+            if (t != null && !matches(e, t)) continue;
+            sel.add(e);
+        }
+        if (q.sort() != null && !q.sort().isBlank()) {
+            String sc2 = q.sort();
+            boolean num = ix.isNumeric(sc2);
+            if (num) sel.sort(Comparator.comparing((Entry e) -> { BigDecimal d = ix.delta(e, sc2); return d == null ? BigDecimal.ZERO : d.abs(); }).reversed());
+            else sel.sort(Comparator.comparing((Entry e) -> Objects.toString(ix.value(e, sc2, true), "")));
+        }
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("total", sel.size());
+        m.put("page", q.page());
+        m.put("size", q.size());
+        m.put("keyColumns", r.keyColumns);
+        List<Map<String, Object>> cols = new ArrayList<>();
+        for (int i = 0; i < r.compareColumns.size(); i++)
+            cols.add(Map.of("name", r.compareColumns.get(i), "numeric", r.numeric[i], "rule", r.columnRules.get(i)));
+        m.put("columns", cols);
+        boolean side = tab.equals("onlyA") || tab.equals("onlyB");
+        if (side) m.put("headers", tab.equals("onlyA") ? r.headersA : r.headersB);
+        List<Map<String, Object>> rows = new ArrayList<>();
+        int from = Math.min(sel.size(), Math.max(0, q.page()) * q.size());
+        for (Entry e : sel.subList(from, Math.min(sel.size(), from + q.size()))) {
+            Map<String, Object> row = new LinkedHashMap<>();
+            row.put("key", e.keyValues());
+            row.put("rawKey", e.key());
+            row.put("status", e.kind() == Kind.EQUAL ? "MATCH" : e.kind() == Kind.DIFF ? "DIFF" : e.kind() == Kind.ONLY_A ? "ONLY_A" : "ONLY_B");
+            if (e.s() != null) row.put("row", e.s().row());
+            if (e.d() != null) {
+                Set<Integer> mm = new HashSet<>();
+                for (int i : e.d().mismatch()) mm.add(i);
+                List<Map<String, Object>> cells = new ArrayList<>();
+                for (int i = 0; i < e.d().a().length; i++) {
+                    Map<String, Object> c = new HashMap<>();
+                    c.put("a", e.d().a()[i]);
+                    c.put("b", e.d().b()[i]);
+                    c.put("m", mm.contains(i));
+                    if (r.numeric[i]) {
+                        BigDecimal x = CellComparer.parse(e.d().a()[i]), y = CellComparer.parse(e.d().b()[i]);
+                        if (x != null && y != null && x.compareTo(y) != 0) {
+                            c.put("d", CellComparer.plain(y.subtract(x)));
+                            c.put("p", pct(x, y));
+                        }
+                    }
+                    cells.add(c);
+                }
+                row.put("cells", cells);
+            }
+            if (links != null) row.put("links", links.apply(e));
+            rows.add(row);
+        }
+        m.put("rows", rows);
+        m.put("truncated", r.diffRowsTruncated || r.onlyATruncated || r.onlyBTruncated || ("all".equals(f) && r.equalRowsTruncated));
+        return m;
+    }
+
+    private static boolean matches(Entry e, String t) {
+        if (matches(e.keyValues(), t)) return true;
+        if (e.d() != null) return matches(e.d().a(), t) || matches(e.d().b(), t);
+        return matches(e.s().row(), t);
+    }
+
+    private static boolean matches(String[] vals, String t) {
+        for (String v : vals) if (v != null && v.toLowerCase(Locale.ROOT).contains(t)) return true;
+        return false;
+    }
+
+    /** Groups of one grouping (e.g. trades by portfolio, or by collateral) with counts. */
+    public static Map<String, Object> groupsPage(DiffResult r, int gi, Query q) {
+        var all = r.groups.get(gi).entrySet().stream()
+                .filter(e -> "all".equals(q.filter()) || (e.getValue().withDiffs + e.getValue().onlyA + e.getValue().onlyB) > 0)
+                .filter(e -> q.search() == null || q.search().isBlank()
+                        || display(e.getKey()).toLowerCase(Locale.ROOT).contains(q.search().toLowerCase(Locale.ROOT)))
+                .sorted(Map.Entry.comparingByKey())
+                .toList();
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("total", all.size());
+        m.put("page", q.page());
+        m.put("size", q.size());
+        m.put("grouping", r.groupingNames.get(gi));
+        m.put("groupColumns", r.groupingColumns.get(gi));
+        List<Map<String, Object>> rows = new ArrayList<>();
+        int from = Math.min(all.size(), Math.max(0, q.page()) * q.size());
+        for (var e : all.subList(from, Math.min(all.size(), from + q.size()))) {
+            DiffResult.GroupStats g = e.getValue();
+            Map<String, Object> row = new LinkedHashMap<>();
+            row.put("group", e.getKey());
+            row.put("display", display(e.getKey()));
+            row.put("rowsA", g.rowsA);
+            row.put("rowsB", g.rowsB);
+            row.put("matched", g.matched);
+            row.put("withDiffs", g.withDiffs);
+            row.put("onlyA", g.onlyA);
+            row.put("onlyB", g.onlyB);
+            rows.add(row);
+        }
+        m.put("rows", rows);
+        return m;
+    }
+}

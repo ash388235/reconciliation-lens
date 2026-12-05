@@ -1,0 +1,37 @@
+# Reconcile config: one entry per feed.
+# Paths are relative to this config file.
+feeds:
+  # ---------------- CSV feed ----------------
+  - name: trades
+    baseline: sample_data/trades_baseline.csv     # A
+    testrun:  sample_data/trades_testrun.csv      # B
+    delimiter: ","
+    primary_key: [trade_id]                       # one or more columns used to join A and B
+    default_type: text                            # type for columns not listed below
+    ignore_columns: [load_ts]                     # never compared
+    columns:
+      quantity: {type: numeric, tolerance: 0}     # exact match
+      price:    {type: numeric, tolerance: 0.01}  # allow +/- 0.01
+      notional: {type: numeric, tolerance: 0.01}
+      status:   {type: text, case_insensitive: true}   # BOOKED == booked
+
+  # ---------------- delimited text feed (pipe), composite key ----------------
+  - name: customers
+    baseline: sample_data/customers_baseline.txt
+    testrun:  sample_data/customers_testrun.txt
+    delimiter: "|"                                # use "\t" or tab for tab-delimited
+    primary_key: [region, cust_id]
+    ignore_columns: [updated_by]
+    columns:
+      name:         {type: text}                  # case-sensitive by default, spaces trimmed
+      credit_limit: {type: numeric}               # tolerance defaults to 0 = exact
+      balance:      {type: numeric, ignore_decimals: true}   # compare whole-number part only
+
+  # ---------------- Excel feed ----------------
+  - name: positions
+    baseline: {path: sample_data/positions_baseline.xlsx, sheet: positions}
+    testrun:  {path: sample_data/positions_testrun.xlsx,  sheet: positions}
+    primary_key: position_id
+    columns:
+      mtm: {type: numeric, round: 2}              # round both sides to 2 dp, then exact
+      pnl: {type: numeric, tolerance: 0.05}

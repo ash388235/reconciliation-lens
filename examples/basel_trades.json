@@ -1,0 +1,89 @@
+{
+  "allowDuplicateKeys": false,
+  "caseInsensitive": false,
+  "columns": {
+    "notional": {
+      "aggregate": "AUTO",
+      "caseInsensitive": false,
+      "ignoreDecimals": true,
+      "round": null,
+      "tolerance": 0.0,
+      "tolerancePct": null,
+      "trim": true,
+      "type": "NUMERIC"
+    },
+    "mtm": {
+      "aggregate": "AUTO",
+      "caseInsensitive": false,
+      "ignoreDecimals": false,
+      "round": null,
+      "tolerance": 0.01,
+      "tolerancePct": null,
+      "trim": true,
+      "type": "NUMERIC"
+    },
+    "ead": {
+      "aggregate": "AUTO",
+      "caseInsensitive": false,
+      "ignoreDecimals": false,
+      "round": null,
+      "tolerance": 0.01,
+      "tolerancePct": null,
+      "trim": true,
+      "type": "NUMERIC"
+    },
+    "pse": {
+      "aggregate": "AUTO",
+      "caseInsensitive": false,
+      "ignoreDecimals": false,
+      "round": null,
+      "tolerance": 0.01,
+      "tolerancePct": null,
+      "trim": true,
+      "type": "NUMERIC"
+    },
+    "rwa": {
+      "aggregate": "AUTO",
+      "caseInsensitive": false,
+      "ignoreDecimals": false,
+      "round": null,
+      "tolerance": 0.01,
+      "tolerancePct": null,
+      "trim": true,
+      "type": "NUMERIC"
+    },
+    "risk_weight_pct": {
+      "aggregate": "AUTO",
+      "caseInsensitive": false,
+      "ignoreDecimals": false,
+      "round": null,
+      "tolerance": 0.0,
+      "tolerancePct": null,
+      "trim": true,
+      "type": "NUMERIC"
+    },
+    "cpty_rating": {
+      "aggregate": "AUTO",
+      "caseInsensitive": true,
+      "ignoreDecimals": false,
+      "round": null,
+      "tolerance": 0.0,
+      "tolerancePct": null,
+      "trim": true,
+      "type": "TEXT"
+    }
+  },
+  "defaultTolerance": 0.0,
+  "defaultType": "TEXT",
+  "delimiter": "|",
+  "encoding": "UTF-8",
+  "ignoreColumns": [
+    "load_ts"
+  ],
+  "keyColumns": [
+    "trade_id"
+  ],
+  "name": "basel_trades",
+  "sheet": null,
+  "trim": true
+}

@@ -1,0 +1,90 @@
+{
+  "allowDuplicateKeys": false,
+  "caseInsensitive": false,
+  "columns": {
+    "trade_count": {
+      "aggregate": "AUTO",
+      "caseInsensitive": false,
+      "ignoreDecimals": false,
+      "round": null,
+      "tolerance": 0.0,
+      "tolerancePct": null,
+      "trim": true,
+      "type": "NUMERIC"
+    },
+    "ead": {
+      "aggregate": "AUTO",
+      "caseInsensitive": false,
+      "ignoreDecimals": false,
+      "round": null,
+      "tolerance": 1.0,
+      "tolerancePct": null,
+      "trim": true,
+      "type": "NUMERIC"
+    },
+    "pse": {
+      "aggregate": "AUTO",
+      "caseInsensitive": false,
+      "ignoreDecimals": false,
+      "round": null,
+      "tolerance": 1.0,
+      "tolerancePct": null,
+      "trim": true,
+      "type": "NUMERIC"
+    },
+    "rwa": {
+      "aggregate": "AUTO",
+      "caseInsensitive": false,
+      "ignoreDecimals": false,
+      "round": null,
+      "tolerance": 1.0,
+      "tolerancePct": null,
+      "trim": true,
+      "type": "NUMERIC"
+    },
+    "avg_risk_weight_pct": {
+      "aggregate": "AUTO",
+      "caseInsensitive": false,
+      "ignoreDecimals": false,
+      "round": 2,
+      "tolerance": 0.0,
+      "tolerancePct": null,
+      "trim": true,
+      "type": "NUMERIC"
+    },
+    "capital_requirement": {
+      "aggregate": "AUTO",
+      "caseInsensitive": false,
+      "ignoreDecimals": false,
+      "round": null,
+      "tolerance": 1.0,
+      "tolerancePct": null,
+      "trim": true,
+      "type": "NUMERIC"
+    },
+    "cva_rwa": {
+      "aggregate": "AUTO",
+      "caseInsensitive": false,
+      "ignoreDecimals": false,
+      "round": null,
+      "tolerance": 1.0,
+      "tolerancePct": null,
+      "trim": true,
+      "type": "NUMERIC"
+    }
+  },
+  "defaultTolerance": 0.0,
+  "defaultType": "TEXT",
+  "delimiter": ",",
+  "encoding": "UTF-8",
+  "ignoreColumns": [
+    "run_id",
+    "load_ts"
+  ],
+  "keyColumns": [
+    "portfolio_id"
+  ],
+  "name": "basel_portfolio",
+  "sheet": null,
+  "trim": true
+}

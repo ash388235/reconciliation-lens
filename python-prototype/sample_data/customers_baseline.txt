@@ -1,0 +1,5 @@
+region|cust_id|name|city|credit_limit|balance|updated_by
+EU|C1|Acme Ltd|London|50000|1200.75|batch
+EU|C2|Globex|Paris|75000|3400.10|batch
+US|C1|Initech|Austin|20000|500.99|batch
+US|C3|Umbrella|Raccoon City|100000|0.00|batch
