@@ -124,6 +124,10 @@ public class ReviewService implements JobService.JobListener {
         /** Also save as an explanation rule on a template (default: the job's template). Needs APPROVER or ADMIN. */
         public boolean saveAsRule;
         public String template;
+        /** Rule only: tolerance around the reviewed change (null = the same values exactly). */
+        public TemplateRule.Band band;
+        /** Rule only: last day the rule applies (yyyy-MM-dd). */
+        public String expires;
     }
 
     public List<ReviewEvent> annotate(ReconJob job, AnnotationRequest req) {
@@ -163,9 +167,37 @@ public class ReviewService implements JobService.JobListener {
         if (req.saveAsRule) {
             String tpl = req.template != null && !req.template.isBlank() ? req.template : job.setup.template;
             if (tpl == null) throw new IllegalArgumentException("This reconciliation was not started from a template: give template to save the rule on");
-            for (ReviewEvent e : out) addRule(tpl, e.target, status, e.comment, e.ticket, job.id);
+            for (ReviewEvent e : out) ruleFromAnnotation(job, e, tpl, req.band, req.expires);
         }
         return out;
+    }
+
+    /**
+     * Saves an annotation of a job as a template rule, keeping the reviewed values of the rows it covers (so a later
+     * run only gets the status when the difference is the same, or within the band). Role APPROVER or ADMIN.
+     */
+    public TemplateRule ruleFromAnnotation(ReconJob job, String annotationId, String template, TemplateRule.Band band, String expires) {
+        ReviewEvent e = snapshot(job.id).events().stream().filter(x -> annotationId.equals(x.id) && ReviewEvent.ANNOTATION.equals(x.kind))
+                .findFirst().orElseThrow(() -> new NoSuchElementException("No annotation " + annotationId + " in " + job.id));
+        String tpl = template != null && !template.isBlank() ? template : job.setup.template;
+        if (tpl == null) throw new IllegalArgumentException("This reconciliation was not started from a template: give template to save the rule on");
+        return ruleFromAnnotation(job, e, tpl, band, expires);
+    }
+
+    private TemplateRule ruleFromAnnotation(ReconJob job, ReviewEvent e, String tpl, TemplateRule.Band band, String expires) {
+        if (!user.has(Roles.APPROVER) && !user.has(Roles.ADMIN))
+            throw new ForbiddenException("Saving an annotation as a rule needs role APPROVER or ADMIN");
+        TemplateRule r = new TemplateRule();
+        r.target = new ReviewEvent.Target(e.target.type, e.target.feed, e.target.key, e.target.driver);
+        r.status = e.status;
+        r.comment = e.comment;
+        r.ticket = e.ticket;
+        r.sourceJob = job.id;
+        r.sourceAnnotation = e.id;
+        r.rows = RuleValues.capture(job, r.target);
+        r.band = RuleValues.band(band);
+        r.expires = RuleValues.date(expires);
+        return saveRule(tpl, r);
     }
 
     private static String clip(String s, int max) { return s == null ? null : s.length() > max ? s.substring(0, max) : s; }
@@ -375,21 +407,41 @@ public class ReviewService implements JobService.JobListener {
     }
 
     // ------------------------------------------------------------------ template rules
-    public TemplateRule addRule(String template, ReviewEvent.Target target, String status, String comment, String ticket, String sourceJob) {
+    /**
+     * A rule added by hand on the template page (no reviewed values): it needs a per-row band on a measure
+     * (measure + minDelta and/or maxDelta); rows outside the band are annotated OPEN.
+     */
+    public TemplateRule addRule(String template, ReviewEvent.Target target, String status, String comment, String ticket,
+                                String measure, Double minDelta, Double maxDelta, String expires) {
+        if (measure == null || measure.isBlank() || (minDelta == null && maxDelta == null))
+            throw new IllegalArgumentException("A rule added by hand needs a per-row band on a measure (measure, minDelta and/or maxDelta), "
+                    + "so that a new, bigger difference is not hidden. To keep the exact reviewed values instead, save the rule from a review.");
+        if (minDelta != null && maxDelta != null && minDelta > maxDelta) throw new IllegalArgumentException("minDelta must not exceed maxDelta");
+        TemplateRule r = new TemplateRule();
+        r.target = target;
+        r.status = status;
+        r.comment = comment;
+        r.ticket = ticket;
+        r.measure = measure.trim();
+        r.minDelta = minDelta;
+        r.maxDelta = maxDelta;
+        r.expires = RuleValues.date(expires);
+        return saveRule(template, r);
+    }
+
+    private TemplateRule saveRule(String template, TemplateRule r) {
         try {
             templates.versions(template).stream().findAny()
                     .orElseThrow(() -> new NoSuchElementException("No template " + template));
-            TemplateRule r = new TemplateRule();
             r.id = newId();
-            r.target = normalise(target);
-            r.status = status == null ? "EXPECTED" : status.toUpperCase(Locale.ROOT);
+            r.target = normalise(r.target);
+            r.status = r.status == null ? "EXPECTED" : r.status.toUpperCase(Locale.ROOT);
             if (!ReviewSnapshot.STATUSES.contains(r.status)) throw new IllegalArgumentException("status must be one of " + ReviewSnapshot.STATUSES);
-            if (comment == null || comment.isBlank()) throw new IllegalArgumentException("A rule needs a comment");
-            r.comment = clip(comment, 4000);
-            r.ticket = clip(ticket, 200);
+            if (r.comment == null || r.comment.isBlank()) throw new IllegalArgumentException("A rule needs a comment");
+            r.comment = clip(r.comment, 4000);
+            r.ticket = clip(r.ticket, 200);
             r.author = user.name();
             r.created = Instant.now().toString();
-            r.sourceJob = sourceJob;
             synchronized (templates) {
                 List<TemplateRule> rules = templates.rules(template);
                 rules.removeIf(x -> x.target != null && x.target.id().equals(r.target.id()));   // one rule per target
@@ -399,14 +451,18 @@ public class ReviewService implements JobService.JobListener {
             Map<String, Object> d = new LinkedHashMap<>();
             d.put("template", template);
             d.put("rule", r);
-            audit.record("RULE_SAVED", sourceJob, r.author, d);
+            audit.record("RULE_SAVED", r.sourceJob, r.author, d);
             return r;
         } catch (IOException e) {
             throw new UncheckedIOException(e);
         }
     }
 
-    /** Runs before a job is marked DONE: annotate whatever the template's rules match (author "rule:<id>"). */
+    /**
+     * Runs before a job is marked DONE: applies the template's rules (author "rule:<id>"). A rule gives its status only
+     * to rows whose difference is the reviewed one (or within its band); a row whose difference changed is annotated
+     * OPEN with the reason, so a new defect is never hidden by an old rule.
+     */
     @Override
     public void beforeDone(ReconJob job) {
         String tpl = job.setup.template;
@@ -421,38 +477,47 @@ public class ReviewService implements JobService.JobListener {
         if (rules.isEmpty()) return;
         String now = Instant.now().toString();
         List<ReviewEvent> out = new ArrayList<>();
+        int applied = 0, changed = 0, expired = 0;
+        Set<String> used = new LinkedHashSet<>();
         for (TemplateRule r : rules) {
             ReviewEvent.Target t = r.target;
             if (t == null || job.setup.feed(t.feed) == null || job.result(t.feed) == null) continue;
-            boolean applies = switch (t.type) {
-                case "ROW", "CAUSE" -> {
-                    Entry e = job.index(t.feed).byKey(t.key);
-                    yield e != null && e.hasIssue();
+            if (RuleValues.expired(r)) { expired++; continue; }
+            for (RuleValues.Outcome o : RuleValues.apply(job, r)) {
+                ReviewEvent e = new ReviewEvent();
+                e.id = newId();
+                e.kind = ReviewEvent.ANNOTATION;
+                e.jobId = job.id;
+                e.at = now;
+                e.author = "rule:" + r.id;
+                e.target = o.target();
+                e.ruleId = r.id;
+                e.template = tpl;
+                e.ticket = r.ticket;
+                if (o.mismatch() == null) {
+                    e.status = r.status;
+                    e.comment = r.comment;
+                    applied++;
+                } else {
+                    e.status = "OPEN";
+                    e.comment = "Rule matched but the difference changed: " + o.mismatch() + ". Not applied (rule: "
+                            + r.status + " – " + r.comment + ")";
+                    changed++;
                 }
-                case "FEED" -> "DIFF".equals(job.feedStatus(t.feed));
-                default -> true;                          // DRIVER: cheap, applies whenever that driver appears
-            };
-            if (!applies) continue;
-            ReviewEvent e = new ReviewEvent();
-            e.id = newId();
-            e.kind = ReviewEvent.ANNOTATION;
-            e.jobId = job.id;
-            e.at = now;
-            e.author = "rule:" + r.id;
-            e.target = new ReviewEvent.Target(t.type, t.feed, t.key, t.driver);
-            e.status = r.status;
-            e.comment = r.comment;
-            e.ticket = r.ticket;
-            e.ruleId = r.id;
-            e.template = tpl;
-            out.add(e);
+                used.add(r.id);
+                out.add(e);
+            }
         }
         append(job.id, out);
-        if (!out.isEmpty()) {
-            job.progress("Template rules: " + out.size() + " of " + rules.size() + " rule(s) of " + tpl + " matched and were applied");
+        if (!out.isEmpty() || expired > 0) {
+            job.progress("Template rules of " + tpl + ": " + applied + " row(s) annotated, " + changed
+                    + " left OPEN because the difference changed" + (expired > 0 ? ", " + expired + " expired rule(s) skipped" : ""));
             Map<String, Object> d = new LinkedHashMap<>();
             d.put("template", tpl);
-            d.put("applied", out.stream().map(x -> x.ruleId).toList());
+            d.put("applied", new ArrayList<>(used));
+            d.put("rowsApplied", applied);
+            d.put("rowsDifferenceChanged", changed);
+            d.put("expired", expired);
             audit.record("RULE_APPLIED", job.id, "system", d);
         }
     }

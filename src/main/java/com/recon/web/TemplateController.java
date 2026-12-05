@@ -77,12 +77,15 @@ public class TemplateController {
         return templates.store().rules(name);
     }
 
-    public record RuleRequest(ReviewEvent.Target target, String status, String comment, String ticket) {}
+    /** A rule added by hand: needs a per-row band on a measure (measure + minDelta and/or maxDelta); expires optional. */
+    public record RuleRequest(ReviewEvent.Target target, String status, String comment, String ticket,
+                              String measure, Double minDelta, Double maxDelta, String expires) {}
 
     @PostMapping("/{name}/rules")
     public TemplateRule addRule(@PathVariable String name, @RequestBody RuleRequest req) {
         if (req.target() == null) throw new IllegalArgumentException("target is required");
-        return review.addRule(name, req.target(), req.status(), req.comment(), req.ticket(), null);
+        return review.addRule(name, req.target(), req.status(), req.comment(), req.ticket(),
+                req.measure(), req.minDelta(), req.maxDelta(), req.expires());
     }
 
     @DeleteMapping("/{name}/rules/{ruleId}")

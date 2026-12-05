@@ -201,10 +201,99 @@ class ReviewTemplateAuditTest {
         ReconJob next = await(n.jobs(), CurrentUser.as("alice", () -> n.templates().run("Basel RWA", new TemplateService.RunRequest())).id);
         Map<String, Object> c = n.review().counts(next, "trades", ResultViews.Scope.ALL);
         assertEquals(16L, c.get("EXPECTED"));
-        ReviewEvent auto = n.review().annotations(next.id, "trades", null, "DRIVER", true).get(0);
+        assertEquals(16, rules.get(0).rows.size(), "the rule keeps the 16 reviewed rows and their values");
+        ReviewEvent auto = n.review().annotations(next.id, "trades", "TRD0000133", "ROW", true).get(0);
         assertEquals(rules.get(0).id, auto.ruleId);
+        assertEquals("EXPECTED", auto.status);
         assertFalse(n.audit().read(next.id, "RULE_APPLIED", 5).isEmpty());
         assertFalse(n.audit().read(null, "TEMPLATE_SAVED", 5).isEmpty());
+    }
+
+    private String upload(Node n, String name, String content) throws Exception {
+        return n.uploads().save(new java.io.ByteArrayInputStream(content.getBytes(java.nio.charset.StandardCharsets.UTF_8)), name).id();
+    }
+
+    private ReconJob runTpl(Node n, String tpl, String base, String test) throws Exception {
+        TemplateService.RunRequest rr = new TemplateService.RunRequest();
+        rr.sources.put("pos", Map.of("baseline", upload(n, "base.csv", base), "testrun", upload(n, "test.csv", test)));
+        return await(n.jobs(), CurrentUser.as("alice", () -> n.templates().run(tpl, rr)).id);
+    }
+
+    /** A rule saved from a review keeps the reviewed values: a different difference next time is left OPEN, not hidden. */
+    @Test
+    void rulesOnlyExplainTheReviewedDifference() throws Exception {
+        Node n = node(false);
+        ReconSetup s = new ReconSetup();
+        s.name = "positions";
+        ReconSetup.Feed f = new ReconSetup.Feed();
+        f.id = "pos";
+        f.config = new com.recon.engine.FeedConfig();
+        f.config.name = "pos";
+        f.config.delimiter = ";";
+        f.config.keyColumns = new ArrayList<>(List.of("id"));
+        f.config.columns.put("qty", com.recon.engine.ColumnRule.of(com.recon.engine.ColumnRule.Type.NUMERIC));
+        s.feeds.add(f);
+        TemplateService.SaveRequest sr = new TemplateService.SaveRequest();
+        sr.name = "Positions";
+        sr.setup = s;
+        CurrentUser.as("admin", () -> n.templates().save(sr));
+        String base = "id;qty\nA1;5\nA2;10\nA3;1\n";
+
+        ReconJob day1 = runTpl(n, "Positions", base, "id;qty\nA1;5\nA2;12\nA3;2\n");
+        ReviewService.AnnotationRequest a = ann("ROW", "pos", null, null, "EXPECTED", "lot split, R-2026.12");
+        a.keys = List.of("A2", "A3");                                  // multi-row review: one rule per row
+        a.saveAsRule = true;
+        CurrentUser.as("carol", () -> n.review().annotate(day1, a));
+        List<TemplateRule> rules = n.templates().store().rules("Positions");
+        assertEquals(2, rules.size());
+        assertArrayEquals(new String[]{"10", "12"}, rules.stream().filter(r -> r.target.key.equals("A2")).findFirst().orElseThrow().rows.get("A2").values.get("qty"));
+
+        // same difference: explained by the rules
+        ReconJob day2 = runTpl(n, "Positions", base, "id;qty\nA1;5\nA2;12\nA3;2\n");
+        assertEquals(0L, n.review().counts(day2, "pos", ResultViews.Scope.ALL).get("unexplained"));
+
+        // qty 10 -> 6006: the rule matches the key but the difference changed -> OPEN with the reason
+        ReconJob day3 = runTpl(n, "Positions", base, "id;qty\nA1;5\nA2;6006\nA3;2\n");
+        Map<String, Object> c3 = n.review().counts(day3, "pos", ResultViews.Scope.ALL);
+        assertEquals(1L, c3.get("unexplained"));
+        assertEquals(1L, c3.get("OPEN"));
+        ReviewEvent open = n.review().annotations(day3.id, "pos", "A2", null, true).get(0);
+        assertEquals("OPEN", open.status);
+        assertTrue(open.comment.contains("difference changed") && open.comment.contains("6006"), open.comment);
+
+        // re-reviewed with a band of +-10 on the change: 10 -> 6010 is within it
+        ReviewService.AnnotationRequest b = ann("ROW", "pos", "A2", null, "EXPLAINED", "migration: qty restated");
+        b.saveAsRule = true;
+        b.band = new TemplateRule.Band();
+        b.band.abs = 10.0;
+        b.expires = java.time.LocalDate.now().plusDays(30).toString();
+        CurrentUser.as("carol", () -> n.review().annotate(day3, b));
+        assertEquals(2, n.templates().store().rules("Positions").size(), "one rule per target");
+        ReconJob day4 = runTpl(n, "Positions", base, "id;qty\nA1;5\nA2;6010\nA3;2\n");
+        assertEquals(0L, n.review().counts(day4, "pos", ResultViews.Scope.ALL).get("unexplained"));
+        ReconJob day5 = runTpl(n, "Positions", base, "id;qty\nA1;5\nA2;6030\nA3;2\n");
+        assertEquals(1L, n.review().counts(day5, "pos", ResultViews.Scope.ALL).get("unexplained"));
+
+        // a new column changing on a reviewed row is a different difference
+        ReconJob day6 = runTpl(n, "Positions", "id;qty;desk\nA1;5;x\nA2;10;R\nA3;1;x\n", "id;qty;desk\nA1;5;x\nA2;6010;C\nA3;2;x\n");
+        assertTrue(n.review().annotations(day6.id, "pos", "A2", null, true).get(0).comment.contains("desk"));
+
+        // rules added by hand need a band; expired rules are skipped
+        ReviewEvent.Target feedT = new ReviewEvent.Target("FEED", "pos", null, null);
+        assertThrows(IllegalArgumentException.class, () -> n.review().addRule("Positions", feedT, "EXPECTED", "anything", null, null, null, null, null));
+        n.review().addRule("Positions", feedT, "EXPECTED", "small qty moves", null, "qty", -5.0, 5.0, java.time.LocalDate.now().minusDays(1).toString());
+        ReconJob day7 = runTpl(n, "Positions", base, "id;qty\nA1;6\nA2;6006\nA3;2\n");
+        assertEquals(1L, n.review().counts(day7, "pos", ResultViews.Scope.ALL).get("unexplained"), "expired band rule not applied to A1");
+        n.review().addRule("Positions", feedT, "EXPECTED", "small qty moves", null, "qty", -5.0, 5.0, null);
+        ReconJob day8 = runTpl(n, "Positions", base, "id;qty\nA1;6\nA2;6006\nA3;2\nA4;100\n");
+        Map<String, Object> c8 = n.review().counts(day8, "pos", ResultViews.Scope.ALL);
+        assertEquals(1L, c8.get("unexplained"), "A4 (+100, added) is outside the band: " + c8);
+
+        // an approver can save an existing annotation as a rule
+        ReviewEvent ann = CurrentUser.as("bob", () -> n.review().annotate(day8, ann("ROW", "pos", "A4", null, "EXPECTED", "new position"))).get(0);
+        TemplateRule fromAnn = n.review().ruleFromAnnotation(day8, ann.id, null, null, null);
+        assertEquals(ann.id, fromAnn.sourceAnnotation);
+        assertEquals("ONLY_B", fromAnn.rows.get("A4").status);
     }
 
     @Test

@@ -450,6 +450,18 @@ public class ApiController {
         return m;
     }
 
+    /** Body of POST /api/jobs/{id}/annotations/{annotationId}/rule. */
+    public record RuleFromAnnotation(String template, com.recon.template.TemplateRule.Band band, String expires) {}
+
+    /** Save an existing annotation as a template rule, with its reviewed values (role APPROVER). */
+    @PostMapping("/jobs/{id}/annotations/{annotationId}/rule")
+    public com.recon.template.TemplateRule ruleFromAnnotation(@PathVariable String id, @PathVariable String annotationId,
+                                                              @RequestBody(required = false) RuleFromAnnotation req) {
+        ReconJob job = jobs.done(id);
+        RuleFromAnnotation r = req == null ? new RuleFromAnnotation(null, null, null) : req;
+        return review.ruleFromAnnotation(job, annotationId, r.template(), r.band(), r.expires());
+    }
+
     /** Whole-job review state: unexplained rows per feed and in total, sign-off state. */
     @GetMapping("/jobs/{id}/review")
     public Map<String, Object> jobReview(@PathVariable String id) {
