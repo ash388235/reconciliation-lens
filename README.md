@@ -109,6 +109,8 @@ The UI/API only talk to the engine through `DiffRunner` (today `LocalDiffRunner`
   (each node diffs its partitions, the coordinator merges), so one 60 GB node is not the limit.
   For very large feeds the same partition-and-merge plan maps directly onto Spark if you prefer that route.
 
+See **docs/SIZING.md** for measured throughput and ECS / pod sizing.
+
 ## Settings (`application.properties`)
 
 | Property | Default | Meaning |
