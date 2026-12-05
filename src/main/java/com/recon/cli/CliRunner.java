@@ -144,7 +144,8 @@ public class CliRunner {
                 if (job.result(f.id) == null) continue;
                 Path x = outDir.resolve(f.id + ".xlsx");
                 try (OutputStream os = Files.newOutputStream(x)) {
-                    ExcelExporter.write(job, f.id, ResultViews.Scope.ALL, null, os);
+                    ExcelExporter.write(job, f.id, ResultViews.Scope.ALL, null, review.snapshot(job.id),
+                            review.counts(job, f.id, ResultViews.Scope.ALL), os);
                 }
             }
             report.put("exitCode", code);

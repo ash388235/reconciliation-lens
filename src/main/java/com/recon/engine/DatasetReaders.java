@@ -34,7 +34,7 @@ public final class DatasetReaders {
 
     public static RowReader open(Path file, String originalName, FeedConfig cfg) throws IOException {
         String name = originalName == null ? file.getFileName().toString() : originalName;
-        if (isExcel(name)) return new ExcelReader(file, cfg.sheet);
+        if (isExcel(name)) return new ExcelReader(file, cfg.sheet, cfg);
         Charset cs = charsetFor(file, cfg.encoding);
         String delim = resolveDelimiter(cfg.delimiter, file, cs.name());
         return new CsvReader(file, name, delim, cs);
@@ -226,7 +226,19 @@ public final class DatasetReaders {
         private final DataFormatter fmt = new DataFormatter(Locale.ROOT);
         private final FormulaEvaluator eval;
 
-        ExcelReader(Path file, String sheetName) throws IOException {
+        /** Per column: decimal separator a typed number is written with, so the column's number format reads it back. */
+        private char[] decimalSep = new char[0];
+        private final FeedConfig cfg;
+
+        ExcelReader(Path file, String sheetName) throws IOException { this(file, sheetName, null); }
+
+        /**
+         * Typed numeric cells are numbers, whatever the feed's text format: they are written as plain digits with the
+         * decimal separator of the column's number format (e.g. 101,25 when the feed reads decimal commas), so a
+         * European CSV and an Excel file of the same data compare equal and nothing becomes unparseable.
+         */
+        ExcelReader(Path file, String sheetName, FeedConfig cfg) throws IOException {
+            this.cfg = cfg;
             wb = WorkbookFactory.create(file.toFile(), null, true);
             Sheet sh = (sheetName == null || sheetName.isBlank()) ? wb.getSheetAt(0) : wb.getSheet(sheetName);
             if (sh == null) throw new IOException("Sheet '" + sheetName + "' not found");
@@ -239,15 +251,33 @@ public final class DatasetReaders {
                     int last = h.size();
                     while (last > 0 && h.get(last - 1).isBlank()) last--;
                     for (int i = 0; i < last; i++) headers.add(clean(h.get(i)));
+                    decimalSep = new char[headers.size()];
+                    for (int i = 0; i < headers.size(); i++) decimalSep[i] = decimalFor(headers.get(i));
                     break;
                 }
             }
         }
 
+        private char decimalFor(String column) {
+            if (cfg == null) return '.';
+            ColumnRule r = cfg.columns == null ? null : cfg.columns.get(column);
+            String d = r != null && r.decimalSeparator != null ? r.decimalSeparator : cfg.decimalSeparator;
+            return d != null && d.trim().equals(",") ? ',' : '.';
+        }
+
         private List<String> cells(Row r, int n) {
             List<String> out = new ArrayList<>(Math.max(n, 0));
-            for (int i = 0; i < n; i++) out.add(value(r.getCell(i)));
+            for (int i = 0; i < n; i++) {
+                String v = value(r.getCell(i));
+                if (i < decimalSep.length && decimalSep[i] == ',' && r.getCell(i) != null && typedNumber(r.getCell(i))) v = v.replace('.', ',');
+                out.add(v);
+            }
             return out;
+        }
+
+        private boolean typedNumber(Cell c) {
+            CellType t = c.getCellType() == CellType.FORMULA ? c.getCachedFormulaResultType() : c.getCellType();
+            return t == CellType.NUMERIC && !DateUtil.isCellDateFormatted(c);
         }
 
         private String value(Cell c) {

@@ -586,6 +586,27 @@ public final class ReconGraph {
         return new ReviewSnapshot.DriverInfo(rc.id(), List.of(self));
     }
 
+    /** Driver id and a readable root-cause label of one row (as /explain buckets it at whole-feed level). */
+    public String[] causeLabel(String feed, Entry e) {
+        if (!e.hasIssue()) return new String[]{null, ""};
+        if (e.kind() == Kind.ONLY_A) return new String[]{"REMOVED", "Removed in test run"};
+        if (e.kind() == Kind.ONLY_B) return new String[]{"ADDED", "Added in test run"};
+        if (e.kind() == Kind.EQUAL) return new String[]{"DUPLICATE", "Duplicate key (only the first row compared)"};
+        DiffResult r = job.result(feed);
+        for (Link l : job.setup.linksTo(feed)) {
+            if (r.keyColumns.equals(l.toColumns)) continue;
+            int gi = r.groupingIndex(ReconSetup.toGrouping(l));
+            String[] mv = gi < 0 ? null : moved(e, gi, null);
+            if (mv != null) return new String[]{movedId(mv[0], mv[1]), mv[2]};
+        }
+        RowCause rc = classify(feed, e, new HashSet<>(Set.of(feed)));
+        return new String[]{rc.id(), switch (rc.kind()) {
+            case "REFERENCE_CHANGE" -> bucketLabel(rc.chains());
+            case "MIXED" -> mixedLabel(bucketLabel(rc.chains()), feed, rc.own());
+            default -> "Own change: " + String.join(", ", rc.own());
+        }};
+    }
+
     /** Effective review status of a row (null without annotations). */
     public ReviewSnapshot.Effective effective(String feed, Entry e) {
         if (review == null || review.isEmpty() || !e.hasIssue()) return null;

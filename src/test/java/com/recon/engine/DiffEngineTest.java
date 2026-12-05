@@ -135,4 +135,41 @@ class DiffEngineTest {
         assertEquals(1, r.mismatchesPerColumn[col(r, "rate")]);   // B2|C1: avg 1 vs avg (1+3)/2 = 2
         assertEquals("DIFF", r.status());
     }
+
+    /** A European CSV (decimal comma) against an Excel file of the same data: typed numbers are numbers, no false diffs. */
+    @Test
+    void europeanCsvVersusExcelTypedNumbers() throws Exception {
+        Path pa = tmp.resolve("base.csv"), pb = tmp.resolve("test.xlsx");
+        Files.writeString(pa, "account;price;notional;qty\nA1;101,25;3.000.000,99;300\nA2;1.234,50;50000,00;6\n");
+        try (org.apache.poi.xssf.usermodel.XSSFWorkbook wb = new org.apache.poi.xssf.usermodel.XSSFWorkbook();
+             java.io.OutputStream os = Files.newOutputStream(pb)) {
+            var sh = wb.createSheet("data");
+            Object[][] rows = {{"account", "price", "notional", "qty"}, {"A1", 101.25, 3000000.99, 300}, {"A2", 1234.5, 50000, 6}};
+            for (int i = 0; i < rows.length; i++) {
+                var row = sh.createRow(i);
+                for (int j = 0; j < rows[i].length; j++) {
+                    Object v = rows[i][j];
+                    if (v instanceof Number n) row.createCell(j).setCellValue(n.doubleValue()); else row.createCell(j).setCellValue((String) v);
+                }
+            }
+            wb.write(os);
+        }
+        FeedConfig f = new FeedConfig();
+        f.name = "eu";
+        f.delimiter = ";";
+        f.decimalSeparator = ",";
+        f.keyColumns = List.of("account");
+        for (String c : List.of("price", "notional", "qty")) f.columns.put(c, num(0));
+        DiffRequest r = new DiffRequest();
+        r.config = f;
+        r.baseline = pa; r.baselineName = "base.csv";
+        r.testrun = pb; r.testrunName = "test.xlsx";
+        r.groupings = new java.util.LinkedHashMap<>();
+        r.workDir = tmp.resolve("work");
+        DiffResult res = new DiffEngine().run(r);
+        assertEquals("MATCH", res.status(), "diff rows: " + res.diffRows.size());
+        assertEquals("CLEAN", res.dataQuality());
+        assertEquals(0, res.totalsA[col(res, "notional")].compareTo(res.totalsB[col(res, "notional")]));
+        assertEquals(0, new java.math.BigDecimal("3050000.99").compareTo(res.totalsB[col(res, "notional")]));
+    }
 }

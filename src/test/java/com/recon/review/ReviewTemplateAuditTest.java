@@ -71,6 +71,12 @@ class ReviewTemplateAuditTest {
         return await(n.jobs(), CurrentUser.as(user, () -> n.jobs().submit(s, user)).id);
     }
 
+    private static ReviewService.AnnotationRequest ann(String type, String feed, String key, String driver, String status, String comment, String ticket) {
+        ReviewService.AnnotationRequest r = ann(type, feed, key, driver, status, comment);
+        r.ticket = ticket;
+        return r;
+    }
+
     private static ReviewService.AnnotationRequest ann(String type, String feed, String key, String driver, String status, String comment) {
         ReviewService.AnnotationRequest r = new ReviewService.AnnotationRequest();
         r.type = type; r.feed = feed; r.key = key; r.driver = driver; r.status = status; r.comment = comment;
@@ -294,6 +300,52 @@ class ReviewTemplateAuditTest {
         TemplateRule fromAnn = n.review().ruleFromAnnotation(day8, ann.id, null, null, null);
         assertEquals(ann.id, fromAnn.sourceAnnotation);
         assertEquals("ONLY_B", fromAnn.rows.get("A4").status);
+    }
+
+    /** The Excel export is review evidence: numbers as numbers, review columns, root cause, sign-off on the cover. */
+    @Test
+    void excelExportCarriesReviewAndSignoff() throws Exception {
+        Node n = node(false);
+        ReconJob job = demo(n, "alice");
+        CurrentUser.as("bob", () -> n.review().annotate(job, ann("CAUSE", "collateral", "COL0013", null, "EXPECTED", "ineligible from Dec", "RISK-1")));
+        CurrentUser.as("dave", () -> n.review().signoff(job, "APPROVED", "ok"));
+        java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
+        ExcelExporter.write(job, "trades", ResultViews.Scope.ALL, null, n.review().snapshot(job.id),
+                n.review().counts(job, "trades", ResultViews.Scope.ALL), bos);
+        try (var wb = new org.apache.poi.xssf.usermodel.XSSFWorkbook(new java.io.ByteArrayInputStream(bos.toByteArray()))) {
+            var cover = wb.getSheet("Summary");
+            Map<String, String> kv = new HashMap<>();
+            for (var row : cover) if (row.getCell(0) != null && row.getCell(1) != null)
+                kv.putIfAbsent(row.getCell(0).toString(), row.getCell(1).toString());
+            assertEquals("APPROVED", kv.get("Sign-off state"));
+            assertEquals("dave", kv.get("Signed off by"));
+            assertTrue(kv.containsKey("Sign-off history"));
+            var diffs = wb.getSheet("Differences");
+            List<String> head = new ArrayList<>();
+            diffs.getRow(0).forEach(c -> head.add(c.getStringCellValue()));
+            int keyCol = 0, review = head.indexOf("review"), comment = head.indexOf("comment"), ticket = head.indexOf("ticket"),
+                    author = head.indexOf("reviewed by"), cause = head.indexOf("root cause / driver"), rwaB = head.indexOf("rwa [B]");
+            assertTrue(review > 0 && comment > 0 && ticket > 0 && author > 0 && cause > 0 && rwaB > 0, head.toString());
+            boolean found = false;
+            for (var row : diffs) {
+                if (row.getRowNum() == 0) continue;
+                assertEquals(org.apache.poi.ss.usermodel.CellType.NUMERIC, row.getCell(rwaB).getCellType(), "rwa is a number");
+                if ("TRD0000041".equals(row.getCell(keyCol).getStringCellValue())) {
+                    found = true;
+                    assertEquals("EXPECTED", row.getCell(review).getStringCellValue());
+                    assertEquals("ineligible from Dec", row.getCell(comment).getStringCellValue());
+                    assertEquals("RISK-1", row.getCell(ticket).getStringCellValue());
+                    assertEquals("bob", row.getCell(author).getStringCellValue());
+                    assertTrue(row.getCell(cause).getStringCellValue().contains("COL0013"));
+                }
+            }
+            assertTrue(found);
+            var onlyA = wb.getSheet("Only In Baseline");
+            List<String> h2 = new ArrayList<>();
+            onlyA.getRow(0).forEach(c -> h2.add(c.getStringCellValue()));
+            assertTrue(h2.contains("review") && h2.contains("root cause / driver"));
+            assertEquals("UNREVIEWED", onlyA.getRow(1).getCell(h2.indexOf("review")).getStringCellValue());
+        }
     }
 
     @Test

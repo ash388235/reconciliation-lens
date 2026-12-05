@@ -418,7 +418,9 @@ public class ApiController {
         det.put("feed", f);
         det.put("scope", label);
         audit.record("EXPORT", id, det);
-        StreamingResponseBody body = out -> ExcelExporter.write(job, f, sc, label, out);
+        var snap = review.snapshot(job.id);
+        Map<String, Object> sums = review.counts(job, f, sc);
+        StreamingResponseBody body = out -> ExcelExporter.write(job, f, sc, label, snap, sums, out);
         return ResponseEntity.ok()
                 .header(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=\"" + file + ".xlsx\"")
                 .contentType(MediaType.parseMediaType("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"))
