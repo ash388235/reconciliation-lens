@@ -31,7 +31,7 @@ import java.util.*;
  *   --timeout-minutes=N                    give up after N minutes (default 720)
  * </pre>
  * Local file paths are read directly (no recon.input-root needed on the command line). Exit codes: 0 pass,
- * 1 unexplained differences or threshold breached, 2 error.
+ * 1 schema change, data quality, unexplained differences or threshold breached, 2 error.
  */
 @Component
 public class CliRunner {
@@ -212,9 +212,11 @@ public class CliRunner {
         return uploads.register(real, real.getFileName().toString(), "file:" + real).id();
     }
 
-    /** Verdicts written to summary.json (exit code 0 for the first three, 1 for FAIL_*, 2 for ERROR). */
+    /** Verdicts written to summary.json (exit code 0 for the first three, 1 for FAIL_* (most severe first: schema,
+     *  data quality, unexplained, threshold), 2 for ERROR). */
     public static final String MATCH = "MATCH", EXPLAINED = "ALL_DIFFERENCES_EXPLAINED", WITHIN = "WITHIN_THRESHOLDS",
-            FAIL_UNEXPLAINED = "FAIL_UNEXPLAINED", FAIL_THRESHOLD = "FAIL_THRESHOLD", FAIL_DATA_QUALITY = "FAIL_DATA_QUALITY";
+            FAIL_UNEXPLAINED = "FAIL_UNEXPLAINED", FAIL_THRESHOLD = "FAIL_THRESHOLD", FAIL_DATA_QUALITY = "FAIL_DATA_QUALITY",
+            FAIL_SCHEMA = "FAIL_SCHEMA";
 
     /** Verdict, reasons and per-feed numbers; returns the exit code. */
     @SuppressWarnings("unchecked")
@@ -224,6 +226,8 @@ public class CliRunner {
         List<String> reasons = new ArrayList<>();
         Set<String> failures = new LinkedHashSet<>();
         List<Map<String, Object>> feeds = new ArrayList<>();
+        List<Map<String, Object>> schemaChanges = new ArrayList<>();
+        long warnNew = 0;
         for (ReconSetup.Feed f : job.setup.feeds) {
             if (job.result(f.id) == null) continue;
             Map<String, Object> sum = ResultViews.summary(job.index(f.id), ResultViews.Scope.ALL);
@@ -237,8 +241,33 @@ public class CliRunner {
             fm.put("summary", sum);
             fm.put("review", fr);
             feeds.add(fm);
-            // data quality: errors / warnings fail the run unless the thresholds allow them
-            String dq = job.result(f.id).dataQuality();
+            // schema: a compared column missing from the test run fails the run unless reviewed (expected / explained)
+            // or allowed with {"allowSchemaChange": true}; new test-run columns only with {"allowNewColumns": false}
+            boolean allowSchema = flag(th.get("allowSchemaChange"), f.id, false);
+            boolean allowNew = flag(th.get("allowNewColumns"), f.id, true);
+            long schemaIssues = n(fr.get("schemaIssues")), schemaUn = n(fr.get("schemaUnexplained"));
+            for (Map<String, Object> sc : (List<Map<String, Object>>) fr.getOrDefault("schema", List.of())) {
+                Map<String, Object> x = new LinkedHashMap<>(sc);
+                x.put("feed", f.id);
+                schemaChanges.add(x);
+                boolean missing = "MISSING_IN_TEST_RUN".equals(sc.get("change"));
+                boolean explained = Boolean.TRUE.equals(sc.get("explained"));
+                if (explained) continue;
+                String col = (String) sc.get("column");
+                if (missing && !allowSchema) {
+                    reasons.add(f.id + ": column " + col + " is in the baseline but missing from the test run (schema change); review it as "
+                            + "expected, or allow with thresholds {\"allowSchemaChange\": true}");
+                    failures.add(FAIL_SCHEMA);
+                } else if (!missing && !allowNew) {
+                    reasons.add(f.id + ": column " + col + " is new in the test run (schema change, not allowed by {\"allowNewColumns\": false})");
+                    failures.add(FAIL_SCHEMA);
+                } else if (!missing) {
+                    reasons.add(f.id + ": column " + col + " is new in the test run (warning)");
+                    warnNew++;
+                } else reasons.add(f.id + ": column " + col + " is missing from the test run (allowed by allowSchemaChange)");
+            }
+            // data quality of the rows: errors / warnings fail the run unless the thresholds allow them (schema: above)
+            String dq = job.result(f.id).rowDataQuality();
             String allowDq = text(th.get("allowDataQuality"), f.id);
             int allowed = allowDq == null ? 0 : switch (allowDq.toUpperCase(Locale.ROOT)) {
                 case "WARNINGS" -> 1;
@@ -251,8 +280,8 @@ public class CliRunner {
                         + "); allow with thresholds {\"allowDataQuality\": \"" + dq + "\"}");
                 failures.add(FAIL_DATA_QUALITY);
             }
-            long unexplained = ((Number) fr.get("unexplained")).longValue();
-            long issues = ((Number) fr.get("rowsWithIssues")).longValue();
+            long unexplained = ((Number) fr.get("unexplained")).longValue() - schemaUn;     // schema issues are judged above
+            long issues = ((Number) fr.get("rowsWithIssues")).longValue() - schemaIssues;
             Long maxUn = limit(th.get("maxUnexplainedRows"), f.id);
             long allowedUn = maxUn == null ? 0 : maxUn;
             if (unexplained > allowedUn) {
@@ -301,13 +330,16 @@ public class CliRunner {
         report.put("rowsWithIssues", totalIssues);
         report.put("unexplained", totalUn);
         report.put("thresholds", th);
+        report.put("schemaChanges", schemaChanges);
         report.put("feeds", feeds);
         report.put("reasons", reasons);
         report.put("failures", new ArrayList<>(failures));
-        String verdict = !failures.isEmpty() ? failures.iterator().next()       // data quality, then unexplained, then thresholds
-                : totalIssues == 0 ? MATCH : totalUn == 0 ? EXPLAINED : WITHIN;
-        if (verdict.equals(WITHIN))
-            reasons.add(totalUn + " row(s) still unexplained, within the thresholds (" + th.get("maxUnexplainedRows") + ")");
+        // schema, then data quality, then unexplained, then thresholds; never MATCH with a schema change left open
+        String verdict = !failures.isEmpty() ? List.of(FAIL_SCHEMA, FAIL_DATA_QUALITY, FAIL_UNEXPLAINED, FAIL_THRESHOLD).stream()
+                .filter(failures::contains).findFirst().orElseThrow()
+                : totalIssues == 0 && warnNew == 0 ? MATCH : totalUn == 0 && warnNew == 0 ? EXPLAINED : WITHIN;
+        if (verdict.equals(WITHIN) && totalUn > 0)
+            reasons.add(totalUn + " issue(s) still unexplained, within the thresholds (" + th.get("maxUnexplainedRows") + ")");
         report.put("verdict", verdict);
         return failures.isEmpty() ? PASS : FAIL;
     }
@@ -327,6 +359,14 @@ public class CliRunner {
     }
 
     private static long n(Object o) { return o instanceof Number x ? x.longValue() : 0; }
+
+    /** A boolean, or a map by feed id with "*" as default. */
+    @SuppressWarnings("unchecked")
+    private static boolean flag(Object spec, String feed, boolean dflt) {
+        if (spec instanceof Map<?, ?> m) spec = ((Map<String, Object>) m).containsKey(feed) ? m.get(feed) : m.get("*");
+        if (spec == null) return dflt;
+        return spec instanceof Boolean b ? b : Boolean.parseBoolean(spec.toString());
+    }
 
     /** A string, or a map by feed id with "*" as default. */
     @SuppressWarnings("unchecked")

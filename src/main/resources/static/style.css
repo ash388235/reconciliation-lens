@@ -293,3 +293,9 @@ select.enc{max-width:260px}
 .gross-note{margin:6px 0 0}
 .badge.MIXED{background:#f3ecfb;color:#5b2d8a;border:1px solid #d7c2ef}
 .badge.DUPLICATE_K{background:#fbeee0;color:#8a3d00}
+/* schema changes: a measure missing from the test run, and the banner naming the columns */
+.kpi.kpi-missing { border: 1px dashed var(--worse); }
+.kpi.kpi-missing .dv { font-size: 1rem; }
+.schema-banner .chip.schema-col { font-weight: 600; }
+.schema-banner .btn.small { margin-left: 2px; }
+.warnbox.schema-banner{border:2px solid var(--worse)}

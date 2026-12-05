@@ -233,8 +233,8 @@ public class ReviewService implements JobService.JobListener {
     private static ReviewEvent.Target normalise(ReviewEvent.Target t) {
         if (t.type == null) t.type = t.driver != null ? "DRIVER" : t.key != null ? "ROW" : "FEED";
         t.type = t.type.trim().toUpperCase(Locale.ROOT);
-        if (!List.of("ROW", "CAUSE", "DRIVER", "FEED", "WARNING").contains(t.type))
-            throw new IllegalArgumentException("target type must be ROW, CAUSE, DRIVER, FEED or WARNING");
+        if (!List.of("ROW", "CAUSE", "DRIVER", "FEED", "WARNING", "SCHEMA").contains(t.type))
+            throw new IllegalArgumentException("target type must be ROW, CAUSE, DRIVER, FEED, WARNING or SCHEMA");
         if (t.feed == null || t.feed.isBlank()) throw new IllegalArgumentException("feed is required");
         switch (t.type) {
             case "ROW", "CAUSE" -> {
@@ -244,6 +244,10 @@ public class ReviewService implements JobService.JobListener {
             case "WARNING" -> {
                 if (t.key == null || t.key.isEmpty() || t.driver == null || !t.driver.startsWith("STALE:"))
                     throw new IllegalArgumentException("WARNING annotation needs key (rawKey of the reference row) and driver (warningId, e.g. STALE:trades__collateral)");
+            }
+            case "SCHEMA" -> {
+                if (t.key == null || t.key.isBlank()) throw new IllegalArgumentException("SCHEMA annotation needs key (the column name)");
+                t.driver = null;
             }
             case "DRIVER" -> {
                 if (t.driver == null || t.driver.isBlank()) throw new IllegalArgumentException("DRIVER annotation needs driver (driverId from /explain)");
@@ -256,6 +260,12 @@ public class ReviewService implements JobService.JobListener {
 
     private static void check(ReconJob job, ReviewEvent.Target t) {
         if (job.setup.feed(t.feed) == null) throw new NoSuchElementException("No feed " + t.feed + " in this reconciliation");
+        if (t.type.equals("SCHEMA")) {
+            DiffResult r = job.result(t.feed);
+            if (r == null || (!r.columnsOnlyInA.contains(t.key) && !r.columnsOnlyInB.contains(t.key)))
+                throw new NoSuchElementException("Column " + t.key + " of " + t.feed + " is not a schema change (it is not missing from or new in the test run)");
+            return;
+        }
         if (t.type.equals("ROW") || t.type.equals("CAUSE") || t.type.equals("WARNING")) {
             DiffResult r = job.result(t.feed);
             ResultIndex ix = job.index(t.feed);
@@ -319,7 +329,31 @@ public class ReviewService implements JobService.JobListener {
             rr.unexplained().forEach((col, d) -> un.merge(col, d, BigDecimal::add));
         }
         un.values().removeIf(v -> v.signum() == 0);
+        // schema changes of the whole feed: a compared column missing from the test run is an issue to review
+        List<Map<String, Object>> schema = new ArrayList<>();
+        long schemaIssues = 0, schemaUnexplained = 0;
+        if (sc.all()) {
+            for (SchemaIssue si : schemaIssues(job, feed)) {
+                ReviewSnapshot.Effective ef = s.schema(feed, si.column());
+                Map<String, Object> x = new LinkedHashMap<>();
+                x.put("column", si.column());
+                x.put("change", si.change());
+                x.put("severity", si.counted() ? "ERROR" : "WARNING");
+                x.put("counted", si.counted());
+                x.put("explained", ef != null && ef.explained());
+                x.put("annotation", ef == null ? null : ef.json());
+                schema.add(x);
+                if (si.counted()) {
+                    c.add(ef);
+                    schemaIssues++;
+                    if (ef == null || !ef.explained()) schemaUnexplained++;
+                }
+            }
+        }
         Map<String, Object> m = c.json();
+        m.put("schema", schema);
+        m.put("schemaIssues", schemaIssues);
+        m.put("schemaUnexplained", schemaUnexplained);
         Map<String, String> ud = new LinkedHashMap<>();
         un.forEach((k, v) -> ud.put(k, com.recon.engine.CellComparer.plain(v)));
         m.put("unexplainedDeltas", ud);
@@ -329,20 +363,43 @@ public class ReviewService implements JobService.JobListener {
         return m;
     }
 
+    /**
+     * A schema change of a feed: change MISSING_IN_TEST_RUN (a compared baseline column the test run lacks: always an
+     * issue) or NEW_IN_TEST_RUN (an issue only when the feed's newColumns is ERROR; else a warning).
+     */
+    public record SchemaIssue(String column, String change, boolean counted) {}
+
+    public static List<SchemaIssue> schemaIssues(ReconJob job, String feed) {
+        DiffResult r = job.result(feed);
+        List<SchemaIssue> out = new ArrayList<>();
+        if (r == null) return out;
+        ReconSetup.Feed f = job.setup.feed(feed);
+        boolean newCounted = f != null && f.newColumnsAreIssues();
+        for (String c : r.columnsOnlyInA) out.add(new SchemaIssue(c, "MISSING_IN_TEST_RUN", true));
+        for (String c : r.columnsOnlyInB) out.add(new SchemaIssue(c, "NEW_IN_TEST_RUN", newCounted));
+        return out;
+    }
+
     /** Whole-job review state: per feed counts (feeds diffed up front or already drilled into), totals, sign-off. */
     public Map<String, Object> jobReview(ReconJob job) {
         Map<String, Object> m = new LinkedHashMap<>();
         Map<String, Object> feeds = new LinkedHashMap<>();
-        long un = 0, issues = 0;
+        long un = 0, issues = 0, schemaUn = 0, schemaIs = 0, defects = 0;
         for (ReconSetup.Feed f : job.setup.feeds) {
             if (job.result(f.id) == null) continue;
             Map<String, Object> c = counts(job, f.id, ResultViews.Scope.ALL);
             feeds.put(f.id, c);
             un += ((Number) c.get("unexplained")).longValue();
             issues += ((Number) c.get("rowsWithIssues")).longValue();
+            schemaUn += ((Number) c.get("schemaUnexplained")).longValue();
+            schemaIs += ((Number) c.get("schemaIssues")).longValue();
+            defects += ((Number) c.get("DEFECT")).longValue();
         }
         m.put("rowsWithIssues", issues);
         m.put("unexplained", un);
+        m.put("schemaIssues", schemaIs);
+        m.put("schemaUnexplained", schemaUn);
+        m.put("defects", defects);
         m.put("feeds", feeds);
         m.put("signoff", signoffSummary(job));
         return m;
@@ -486,7 +543,7 @@ public class ReviewService implements JobService.JobListener {
             ReviewEvent.Target t = r.target;
             if (t == null || job.setup.feed(t.feed) == null || job.result(t.feed) == null) continue;
             if (RuleValues.expired(r)) { expired++; continue; }
-            int specificity = switch (t.type) { case "ROW", "CAUSE", "WARNING" -> 2; case "DRIVER" -> 1; default -> 0; };
+            int specificity = switch (t.type) { case "ROW", "CAUSE", "WARNING", "SCHEMA" -> 2; case "DRIVER" -> 1; default -> 0; };
             for (RuleValues.Outcome o : RuleValues.apply(job, r)) {
                 int rank = (o.mismatch() == null ? 10 : 0) + specificity;
                 Pick p = picks.get(o.target().id());

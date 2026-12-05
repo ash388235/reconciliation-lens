@@ -99,6 +99,14 @@ public final class ExcelExporter {
                     if (e.getValue() instanceof Collection<?> || e.getValue() instanceof Map<?, ?>) continue;
                     mixed(sh, ri++, st, "dataQuality." + e.getKey(), e.getValue());
                 }
+            List<Map<String, Object>> schema = schemaRows(r, reviewSums);
+            if (!schema.isEmpty()) {
+                ri++;
+                text(sh, ri++, st.head, "Schema changes", "");
+                for (Map<String, Object> x : schema)
+                    text(sh, ri++, "ERROR".equals(x.get("severity")) ? st.bad : null, "Column " + x.get("column"),
+                            changeTxt(x.get("change")) + " · " + x.get("severity") + " · " + reviewTxt(x.get("annotation")));
+            }
 
             sh = sheet(wb, "Columns");
             text(sh, 0, st.head, "column", "type", "rule", "mismatches", "match %", "total baseline", "total test run", "total diff", "total diff %",
@@ -176,6 +184,22 @@ public final class ExcelExporter {
                 }
             }
 
+            if (!schema.isEmpty()) {
+                sh = sheet(wb, "Schema Changes");
+                text(sh, 0, st.head, "column", "change", "severity", "counted as issue", "review", "review via", "comment", "ticket", "reviewed by", "reviewed at");
+                ri = 1;
+                for (Map<String, Object> x : schema) {
+                    Row y = sh.createRow(ri++);
+                    @SuppressWarnings("unchecked") Map<String, Object> an = (Map<String, Object>) x.get("annotation");
+                    String[] v = {str(x.get("column")), changeTxt(x.get("change")), str(x.get("severity")), Boolean.TRUE.equals(x.get("counted")) ? "yes" : "no (warning)",
+                            an == null ? "UNREVIEWED" : str(an.get("status")), an == null ? "" : str(an.get("via")), an == null ? "" : str(an.get("comment")),
+                            an == null ? "" : str(an.get("ticket")), an == null ? "" : str(an.get("author")), an == null ? "" : str(an.get("at"))};
+                    for (int i = 0; i < v.length; i++) y.createCell(i).setCellValue(v[i]);
+                }
+            }
+
+            causesSheet(wb, st, job, feed, scope, rows, graph);
+
             side(wb, st, "Only In Baseline", r, r.headersA, rows, Kind.ONLY_A, feed, graph, reviewCols);
             side(wb, st, "Only In Test Run", r, r.headersB, rows, Kind.ONLY_B, feed, graph, reviewCols);
 
@@ -190,11 +214,142 @@ public final class ExcelExporter {
                     x.createCell(2).setCellValue(d.count());
                     StringJoiner sj = new StringJoiner(", ");
                     for (long l : d.lines()) sj.add(String.valueOf(l));
-                    x.createCell(3).setCellValue(sj.toString());
+                    if (d.lines().length > 0 && d.count() > d.lines().length) sj.add("…");
+                    x.createCell(3).setCellValue(d.lines().length > 0 ? sj.toString()
+                            : r.allowDuplicateKeys ? "not tracked: rows sharing a key are consolidated (expected); see the source rows of the key"
+                            : "not tracked for this input (e.g. Excel)");
                 }
             }
             wb.write(out);
         }
+    }
+
+    /** Schema changes of the feed: from the review counts when given (with review state), else from the result. */
+    @SuppressWarnings("unchecked")
+    private static List<Map<String, Object>> schemaRows(DiffResult r, Map<String, Object> reviewSums) {
+        if (reviewSums != null && reviewSums.get("schema") instanceof List<?> l) return (List<Map<String, Object>>) l;
+        List<Map<String, Object>> out = new ArrayList<>();
+        for (String c : r.columnsOnlyInA) out.add(new LinkedHashMap<>(Map.of("column", c, "change", "MISSING_IN_TEST_RUN", "severity", "ERROR", "counted", true)));
+        for (String c : r.columnsOnlyInB) out.add(new LinkedHashMap<>(Map.of("column", c, "change", "NEW_IN_TEST_RUN", "severity", "WARNING", "counted", false)));
+        return out;
+    }
+
+    private static String changeTxt(Object change) {
+        return "MISSING_IN_TEST_RUN".equals(change) ? "in the baseline, missing from the test run" : "NEW_IN_TEST_RUN".equals(change) ? "new in the test run" : str(change);
+    }
+
+    private static String reviewTxt(Object annotation) {
+        if (!(annotation instanceof Map<?, ?> a)) return "UNREVIEWED";
+        return a.get("status") + (a.get("author") == null ? "" : " by " + a.get("author")) + (a.get("comment") == null ? "" : ": " + a.get("comment"));
+    }
+
+    /**
+     * "Causes": what drove the change, as on the overview. A feed with linked detail rows (a portfolio with trades):
+     * the drivers of the whole feed (or the exported scope), then per changed row (up to 500), with rows, measure delta,
+     * share of the change and review state. Any other feed: its rows with issues grouped by root cause / driver.
+     */
+    @SuppressWarnings("unchecked")
+    private static void causesSheet(Workbook wb, Styles st, ReconJob job, String feed, ResultViews.Scope scope, List<Entry> rows, ReconGraph graph) {
+        Sheet sh = sheet(wb, "Causes");
+        text(sh, 0, st.head, "scope", "linked dataset", "driver id", "kind", "cause", "rows", "measure", "measure delta", "share of change %",
+                "review", "unexplained rows", "rows with issues");
+        int ri = 1;
+        List<ReconSetup.Link> detail = job.setup.linksFrom(feed).stream().filter(l -> !graph.isLookup(l) && job.result(l.to) != null).toList();
+        if (!detail.isEmpty()) {
+            List<Entry> changed = rows.stream().filter(e -> e.kind() == Kind.DIFF).toList();
+            for (ReconSetup.Link l : detail) {
+                ri = causeRows(sh, st, ri, scope.all() ? "Whole feed" : "Exported scope", job, graph.explainLink(l, scope.all() ? null : rows, null));
+                int n = 0;
+                for (Entry e : changed) {
+                    if (ri >= MAX_ROWS || ++n > 500) break;
+                    Map<String, Object> le = graph.explainLink(l, List.of(e), null);
+                    ri = causeRows(sh, st, ri, job.setup.feed(feed).config.name + " " + ResultViews.display(e.key()), job, le);
+                }
+            }
+            return;
+        }
+        // no detail rows below: bucket this feed's rows by their driver
+        DiffResult r = job.result(feed);
+        ResultIndex ix = job.index(feed);
+        String measure = null;
+        for (String c : List.of("rwa", "capital_requirement", "ead", "pse", "exposure", "amount", "value", "mtm")) {
+            int i = r.compareColumns.indexOf(c);
+            if (i >= 0 && r.hasTotal(i)) { measure = c; break; }
+        }
+        if (measure == null) for (int i = 0; i < r.compareColumns.size(); i++) if (r.hasTotal(i)) { measure = r.compareColumns.get(i); break; }
+        Map<String, Object[]> buckets = new LinkedHashMap<>();       // id -> {label, count, delta, Counter}
+        BigDecimal total = BigDecimal.ZERO;
+        for (Entry e : rows) {
+            if (!e.hasIssue()) continue;
+            String[] c = graph.causeLabel(feed, e);
+            Object[] b = buckets.computeIfAbsent(str(c[0]), k -> new Object[]{c[1], 0, BigDecimal.ZERO, new ReviewSnapshot.Counter()});
+            b[1] = (Integer) b[1] + 1;
+            BigDecimal d = measure == null ? null : ix.delta(e, measure);
+            if (d != null) { b[2] = ((BigDecimal) b[2]).add(d); total = total.add(d); }
+            ((ReviewSnapshot.Counter) b[3]).add(graph.effective(feed, e));
+        }
+        final BigDecimal tot = total;
+        final String m = measure;
+        List<Map.Entry<String, Object[]>> sorted = new ArrayList<>(buckets.entrySet());
+        sorted.sort(Comparator.comparing((Map.Entry<String, Object[]> x) -> ((BigDecimal) x.getValue()[2]).abs()).reversed());
+        for (var x : sorted) {
+            if (ri >= MAX_ROWS) break;
+            Object[] b = x.getValue();
+            Map<String, Object> rv = ((ReviewSnapshot.Counter) b[3]).json();
+            Row y = sh.createRow(ri++);
+            y.createCell(0).setCellValue(scope.all() ? "Whole feed" : "Exported scope");
+            y.createCell(1).setCellValue("");
+            y.createCell(2).setCellValue(x.getKey());
+            y.createCell(3).setCellValue(kindOf(x.getKey()));
+            y.createCell(4).setCellValue(str(b[0]));
+            y.createCell(5).setCellValue((Integer) b[1]);
+            y.createCell(6).setCellValue(m == null ? "" : m);
+            num(y, 7, m == null ? null : CellComparer.plain((BigDecimal) b[2]), st.number);
+            num(y, 8, m == null || tot.signum() == 0 ? null : ResultViews.pctOf((BigDecimal) b[2], tot), st.number);
+            y.createCell(9).setCellValue(((Number) rv.get("unexplained")).longValue() == 0 ? "all explained" : "not fully explained");
+            num(y, 10, rv.get("unexplained"), st.integer);
+            num(y, 11, rv.get("rowsWithIssues"), st.integer);
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static int causeRows(Sheet sh, Styles st, int ri, String scope, ReconJob job, Map<String, Object> le) {
+        List<Map<String, Object>> drivers = (List<Map<String, Object>>) le.get("drivers");
+        if (drivers == null) return ri;
+        Map<String, Object> rec = (Map<String, Object>) le.get("reconciliation");
+        BigDecimal pd = rec == null ? null : CellComparer.parse(str(rec.get("parentDelta")));
+        String measure = str(le.get("measure"));
+        for (Map<String, Object> d : drivers) {
+            if (ri >= MAX_ROWS) break;
+            Row y = sh.createRow(ri++);
+            y.createCell(0).setCellValue(scope);
+            y.createCell(1).setCellValue(str(le.get("feedName")));
+            y.createCell(2).setCellValue(str(d.get("driverId")));
+            y.createCell(3).setCellValue(str(d.get("kind")));
+            y.createCell(4).setCellValue(str(d.get("label")));
+            num(y, 5, d.get("count"), st.integer);
+            y.createCell(6).setCellValue(measure);
+            num(y, 7, d.get("measureDelta"), st.number);
+            BigDecimal md = d.get("measureDelta") == null ? null : CellComparer.parse(str(d.get("measureDelta")));
+            num(y, 8, md == null || pd == null || pd.signum() == 0 ? null : ResultViews.pctOf(md, pd), st.number);
+            Map<String, Object> an = (Map<String, Object>) d.get("annotation");
+            Map<String, Object> rv = (Map<String, Object>) d.get("review");
+            long un = rv == null ? -1 : ((Number) rv.get("unexplained")).longValue();
+            y.createCell(9).setCellValue(an != null ? str(an.get("status")) + " (" + str(an.get("via")).toLowerCase(Locale.ROOT) + ")"
+                    : un == 0 ? "all explained" : un > 0 ? "not fully explained" : "");
+            if (rv != null) { num(y, 10, rv.get("unexplained"), st.integer); num(y, 11, rv.get("rowsWithIssues"), st.integer); }
+        }
+        return ri;
+    }
+
+    private static String kindOf(String driverId) {
+        if (driverId == null || driverId.isEmpty()) return "";
+        if (driverId.startsWith("REF:")) return "REFERENCE_CHANGE";
+        if (driverId.startsWith("MIXED:")) return "MIXED";
+        if (driverId.startsWith("OWN:")) return "OWN_CHANGE";
+        if (driverId.startsWith("LINKED:")) return "LINKED_CHANGE";
+        if (driverId.startsWith("MOVED:")) return "MOVED";
+        return driverId;
     }
 
     /** status, review, via, comment, ticket, author, at, rule, root cause label, driver id. Returns the next column. */

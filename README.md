@@ -27,8 +27,8 @@ A systemd unit is in `deploy/systemd/recon.service`.
 **Kubernetes / any cloud**: `deploy/k8s/recon.yaml` (stateless pods, results in S3, OIDC login, health probes).
 
 **Headless / CI**: `bin/recon.sh --cli --setup=my-recon.json --out=out/` exits 0 (`MATCH`,
-`ALL_DIFFERENCES_EXPLAINED` or `WITHIN_THRESHOLDS`), 1 (`FAIL_UNEXPLAINED`, `FAIL_THRESHOLD`, `FAIL_DATA_QUALITY`) or
-2 (`ERROR`). See "CLI / CI gating" below.
+`ALL_DIFFERENCES_EXPLAINED` or `WITHIN_THRESHOLDS`), 1 (`FAIL_SCHEMA`, `FAIL_DATA_QUALITY`, `FAIL_UNEXPLAINED`,
+`FAIL_THRESHOLD`) or 2 (`ERROR`). See "CLI / CI gating" below.
 
 Settings can be given in `config/application.properties`, as `--recon.x=y` arguments, or as environment
 variables (`RECON_RESULT_STORE`, `RECON_SECURITY_MODE`, ...). See "Settings" below.
@@ -68,6 +68,8 @@ and Excel (.xlsx/.xls, pick the sheet). Baseline and test run can even be differ
 - data quality, shown next to the diff status as `CLEAN` / `WARNINGS` / `ERRORS`: duplicate keys in unique-key mode
   (the key is flagged DUPLICATE, with the source line numbers), rows with the wrong number of fields (listed by
   line), blank keys, unparseable values
+- **schema changes**: a compared column missing from the test run (dropped or renamed) is an `ERRORS` data-quality
+  finding and an unexplained issue to review (never `MATCH`; CLI `FAIL_SCHEMA`); new test-run columns are a warning
 - **Key is not unique**: rows sharing a key are consolidated into one row per key before comparing.
   A column with one distinct value stays a plain value; several values become a set `{x; y}` and the sets are compared.
   Numeric columns choose an aggregate (sum, average, min, max, set of values, first row). A `row_count` column
@@ -177,7 +179,7 @@ Example config is in `examples/basel_portfolio.json` and `examples/basel_trades.
 ## Review, sign-off and templates
 
 - **Annotate** a row, a root cause (e.g. security SEC0005), a driver from `/explain` (e.g. "trades risk-weight
-  change") or a whole feed as `EXPECTED`, `EXPLAINED`, `DEFECT` or `OPEN`, with a comment and ticket. History is
+  change"), a schema change (a column missing from the test run) or a whole feed as `EXPECTED`, `EXPLAINED`, `DEFECT` or `OPEN`, with a comment and ticket. History is
   kept (append-only). Every row gets an effective status (row, else driver, else root cause, else feed), and
   summaries show how many differences and how much of each number (e.g. RWA) are still **unexplained**.
 - **Sign off** a run (APPROVED / REJECTED). With `recon.signoff.four-eyes=true` the person who ran it cannot
@@ -197,8 +199,9 @@ java -jar target/reconcile-app-0.1.0.jar --cli --setup=setup.json --source=trade
 ```
 Writes `out/summary.json` (with a `verdict`) and an Excel report per feed. Exit code 0 = `MATCH`,
 `ALL_DIFFERENCES_EXPLAINED` or `WITHIN_THRESHOLDS` (unexplained rows within `maxUnexplainedRows` etc.);
-1 = `FAIL_UNEXPLAINED`, `FAIL_THRESHOLD` or `FAIL_DATA_QUALITY` (duplicate keys, malformed rows, unparseable values,
-unless allowed with `"allowDataQuality"`); 2 = `ERROR`. See [docs/API.md](docs/API.md#10-cli--ci-gating).
+1 = `FAIL_SCHEMA` (a compared column missing from the test run and not reviewed, unless `"allowSchemaChange": true`;
+new columns only with `"allowNewColumns": false`), `FAIL_DATA_QUALITY` (duplicate keys, malformed rows, unparseable
+values, unless allowed with `"allowDataQuality"`), `FAIL_UNEXPLAINED` or `FAIL_THRESHOLD`; 2 = `ERROR`. See [docs/API.md](docs/API.md#10-cli--ci-gating).
 
 ## Security and operations
 

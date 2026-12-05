@@ -34,6 +34,13 @@ public final class RuleValues {
         if (ix == null) throw new NoSuchElementException("No feed " + t.feed);
         Map<String, TemplateRule.RowValues> out = new LinkedHashMap<>();
         switch (t.type) {
+            case "SCHEMA" -> {
+                String ch = schemaChange(job, t.feed, t.key);
+                if (ch == null) throw new NoSuchElementException("Column " + t.key + " of " + t.feed + " is not a schema change");
+                TemplateRule.RowValues v = new TemplateRule.RowValues();
+                v.status = ch;
+                out.put(t.key, v);
+            }
             case "ROW", "CAUSE", "WARNING" -> {
                 Entry e = ix.byKey(t.key);
                 if (e == null) throw new NoSuchElementException("No row " + ResultViews.display(t.key) + " in " + t.feed);
@@ -103,6 +110,15 @@ public final class RuleValues {
     /** What a rule does to a new run: one outcome per row it covers that has an issue. */
     static List<Outcome> apply(ReconJob job, TemplateRule r) {
         ReviewEvent.Target t = r.target;
+        if ("SCHEMA".equals(t.type)) {
+            // the same column missing (or new) again: the reviewed schema change; anything else is not this rule's
+            String now = schemaChange(job, t.feed, t.key);
+            if (now == null) return List.of();
+            TemplateRule.RowValues was = r.rows == null ? null : r.rows.get(t.key);
+            String why = was == null ? "the rule has no reviewed schema change; review the column again and save the rule again"
+                    : now.equals(was.status) ? null : "it was " + schemaTxt(was.status) + " when reviewed and is " + schemaTxt(now) + " now";
+            return List.of(new Outcome(new ReviewEvent.Target("SCHEMA", t.feed, t.key, null), why));
+        }
         ResultIndex ix = job.index(t.feed);
         List<Outcome> out = new ArrayList<>();
         boolean keyed = List.of("ROW", "CAUSE", "WARNING").contains(t.type);
@@ -147,6 +163,17 @@ public final class RuleValues {
                         "the rule has no reviewed values (saved by an older version); review the row again and save the rule again"));
         }
         return out;
+    }
+
+    /** MISSING_IN_TEST_RUN, NEW_IN_TEST_RUN, or null when the column is in both files (or not at all). */
+    static String schemaChange(ReconJob job, String feed, String column) {
+        DiffResult r = job.result(feed);
+        if (r == null) return null;
+        return r.columnsOnlyInA.contains(column) ? "MISSING_IN_TEST_RUN" : r.columnsOnlyInB.contains(column) ? "NEW_IN_TEST_RUN" : null;
+    }
+
+    private static String schemaTxt(String s) {
+        return "MISSING_IN_TEST_RUN".equals(s) ? "missing from the test run" : "NEW_IN_TEST_RUN".equals(s) ? "new in the test run" : String.valueOf(s);
     }
 
     private static String plain(double d) { return CellComparer.plain(BigDecimal.valueOf(d)); }

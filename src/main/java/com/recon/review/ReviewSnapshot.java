@@ -47,6 +47,8 @@ public final class ReviewSnapshot {
     private final Map<String, ReviewEvent> causes = new HashMap<>();
     /** Reviews of stale-data warnings: feed + key + warning id (driver field, e.g. STALE:trades__collateral). */
     private final Map<String, ReviewEvent> warnings = new HashMap<>();
+    /** Reviews of schema changes: feed + column (key field), e.g. a column missing from the test run. */
+    private final Map<String, ReviewEvent> schema = new HashMap<>();
     private ReviewEvent signoff;
 
     public ReviewSnapshot(List<ReviewEvent> events) {
@@ -60,6 +62,7 @@ public final class ReviewSnapshot {
                 case "DRIVER" -> drivers.computeIfAbsent(e.target.feed, k -> new HashMap<>()).put(e.target.driver, e);
                 case "CAUSE" -> causes.put(causeId(e.target.feed, e.target.key), e);
                 case "WARNING" -> warnings.put(e.target.feed + "\u0000" + e.target.key + "\u0000" + e.target.driver, e);
+                case "SCHEMA" -> schema.put(e.target.feed + "\u0000" + e.target.key, e);
                 default -> { }
             }
         }
@@ -80,6 +83,12 @@ public final class ReviewSnapshot {
     public boolean needsDrivers() { return !drivers.isEmpty() || !causes.isEmpty(); }
 
     public boolean isEmpty() { return rows.isEmpty() && feeds.isEmpty() && drivers.isEmpty() && causes.isEmpty(); }
+
+    /** Effective review of a schema change (a column of a feed): its SCHEMA review, else the FEED review. Null if none. */
+    public Effective schema(String feed, String column) {
+        ReviewEvent e = schema.get(feed + "\u0000" + column);
+        return e != null ? new Effective(e.status, "SCHEMA", e) : feedEffective(feed);
+    }
 
     public ReviewEvent row(String feed, String key) {
         Map<String, ReviewEvent> m = rows.get(feed);

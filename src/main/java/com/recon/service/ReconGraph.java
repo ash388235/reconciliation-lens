@@ -226,13 +226,13 @@ public final class ReconGraph {
                 Map<String, Object> cj = new LinkedHashMap<>();
                 cj.put("kind", rc.kind());
                 cj.put("driverId", rc.id());
-                cj.put("ownInputColumns", rc.kind().equals("REFERENCE_CHANGE") ? List.of() : rc.own());
+                cj.put("ownInputColumns", rc.kind().equals("REFERENCE_CHANGE") ? List.of() : rc.kind().equals("OWN_CHANGE") ? ownInputsOnly(feed, rc.own()) : rc.own());
                 if (rc.roots() != null) cj.put("rootCauses", rc.roots().stream().map(this::rootRef).toList());
                 if (!rc.chains().isEmpty()) cj.put("rootChanges", rootChanges(rc.chains()));
                 cj.put("label", switch (rc.kind()) {
                     case "REFERENCE_CHANGE" -> "Changed because of reference data: " + bucketLabel(rc.chains());
                     case "MIXED" -> mixedLabel(bucketLabel(rc.chains()), feed, rc.own());
-                    default -> "Own change (no linked reference change drove it): " + String.join(", ", rc.own());
+                    default -> "Own change (no linked reference change drove it): " + String.join(", ", ownInputsOnly(feed, rc.own()));
                 });
                 out.put("cause", cj);
                 out.put("unaffectedBy", rc.unaffected());
@@ -248,8 +248,19 @@ public final class ReconGraph {
             out.put("scopeRows", xRows.size());
         }
         List<Map<String, Object>> links = new ArrayList<>();
-        for (Link l : job.setup.linksFrom(feed)) links.add(explainLink(l, xRows, measure, xi));
+        List<Link> from = job.setup.linksFrom(feed);
+        for (Link l : from) links.add(explainLink(l, xRows, measure, xi));
         out.put("links", links);
+        // an aggregate row (a portfolio) with no reference cause of its own: explained by its changed linked detail rows
+        if (row != null && out.get("cause") instanceof Map<?, ?> c0 && "OWN_CHANGE".equals(c0.get("kind"))) {
+            @SuppressWarnings("unchecked") Map<String, Object> cj = (Map<String, Object>) c0;
+            for (int i = 0; i < from.size(); i++) {
+                Link l = from.get(i);
+                if (isLookup(l) || !hasDrivers(links.get(i))) continue;
+                linkedCauseJson(cj, feed, row, l, links.get(i));
+                break;
+            }
+        }
         if (row != null) out.put("usedBy", usedBy(feed, row));
         Map<String, Object> od = job.onDemandInfo(feed);
         if (od != null) out.putAll(od);
@@ -282,6 +293,11 @@ public final class ReconGraph {
             if (d != null && d.signum() != 0) m.put(c, CellComparer.plain(d));
         }
         return m;
+    }
+
+    /** /explain of one outgoing link for some rows of l.from (null = the whole feed): drivers, scope totals, reconciliation. */
+    public Map<String, Object> explainLink(Link l, List<Entry> xRows, String measure) {
+        return explainLink(l, xRows, measure, idx(l.from));
     }
 
     private Map<String, Object> explainLink(Link l, List<Entry> xRows, String measure, ResultIndex xi) {
@@ -581,6 +597,10 @@ public final class ReconGraph {
         }
         RowCause rc = classify(feed, e, new HashSet<>(Set.of(feed)));
         if (rc.kind().equals("REFERENCE_CHANGE")) return new ReviewSnapshot.DriverInfo(rc.id(), rc.roots());
+        if (rc.kind().equals("OWN_CHANGE")) {
+            Link dl = changedDetailLink(feed, e);
+            if (dl != null) return new ReviewSnapshot.DriverInfo(linkedId(dl), List.of(self));
+        }
         if (rc.kind().equals("MIXED"))       // explained only when both the reference roots and the row's own change are reviewed
             return ReviewSnapshot.DriverInfo.mixed(rc.id(), rc.roots(), self, rc.own(), derivedColumns(feed));
         return new ReviewSnapshot.DriverInfo(rc.id(), List.of(self));
@@ -600,12 +620,116 @@ public final class ReconGraph {
             if (mv != null) return new String[]{movedId(mv[0], mv[1]), mv[2]};
         }
         RowCause rc = classify(feed, e, new HashSet<>(Set.of(feed)));
+        if (rc.kind().equals("OWN_CHANGE")) {
+            Link dl = changedDetailLink(feed, e);
+            if (dl != null) {
+                Map<String, Object> le = explainLink(dl, List.of(e), null, idx(feed));
+                if (hasDrivers(le)) {
+                    Map<String, Object> cj = new LinkedHashMap<>();
+                    linkedCauseJson(cj, feed, e, dl, le);
+                    return new String[]{(String) cj.get("driverId"), (String) cj.get("label")};
+                }
+            }
+        }
         return new String[]{rc.id(), switch (rc.kind()) {
             case "REFERENCE_CHANGE" -> bucketLabel(rc.chains());
             case "MIXED" -> mixedLabel(bucketLabel(rc.chains()), feed, rc.own());
             default -> "Own change: " + String.join(", ", rc.own());
         }};
     }
+
+    // ------------------------------------------------------------------ aggregate rows explained by linked detail rows
+    static String linkedId(Link l) { return "LINKED:" + l.to; }
+
+    private static boolean hasDrivers(Map<String, Object> le) {
+        return le != null && le.get("drivers") instanceof List<?> d && !d.isEmpty();
+    }
+
+    /**
+     * First detail (non-lookup) link of a changed row whose linked rows have differences and are already diffed (e.g. a
+     * portfolio's trades). Such a row is explained by those rows, not by an "own change". Null if none.
+     */
+    public Link changedDetailLink(String feed, Entry e) {
+        if (e.kind() != Kind.DIFF) return null;
+        for (Link l : job.setup.linksFrom(feed)) {
+            if (isLookup(l) || job.result(l.to) == null) continue;
+            Set<String> vals = fromValues(l, e);
+            if (vals.isEmpty() || !job.covered(l.to, l.toColumns, vals)) continue;
+            if (linkedRows(l, vals).stream().anyMatch(Entry::hasIssue)) return l;
+        }
+        return null;
+    }
+
+    /** Own input columns: changed columns minus calculated (derived) ones; all changed columns if only derived ones moved. */
+    private List<String> ownInputsOnly(String feed, List<String> changed) {
+        List<String> out = new ArrayList<>(changed);
+        out.removeAll(derivedColumns(feed));
+        return out.isEmpty() ? changed : out;
+    }
+
+    /**
+     * Fills a /explain "cause" for an aggregate row explained by its linked detail rows: kind LINKED_CHANGE, driverId
+     * LINKED:&lt;feed&gt;, the top drivers of the linked rows with their share of the row's change, and the row's changed
+     * columns that the detail rows do not have (otherChangedColumns, e.g. trade_count; not counted as an own change).
+     */
+    @SuppressWarnings("unchecked")
+    private void linkedCauseJson(Map<String, Object> cj, String feed, Entry e, Link l, Map<String, Object> le) {
+        List<Map<String, Object>> drivers = (List<Map<String, Object>>) le.get("drivers");
+        Map<String, Object> rec = (Map<String, Object>) le.get("reconciliation");
+        String measure = (String) le.get("measure");
+        BigDecimal pd = rec == null ? null : CellComparer.parse((String) rec.get("parentDelta"));
+        DiffResult child = job.result(l.to);
+        List<String> own = new ArrayList<>();
+        for (String c : idx(feed).changedColumns(e)) if (!child.compareColumns.contains(c)) own.add(c);
+        List<Map<String, Object>> top = new ArrayList<>();
+        List<String> parts = new ArrayList<>();
+        for (Map<String, Object> d : drivers) {
+            if (top.size() >= 5) break;
+            Map<String, Object> t = new LinkedHashMap<>();
+            String kind = (String) d.get("kind");
+            String lbl = "OWN_CHANGE".equals(kind) ? "own change of " + feedName(l.to) + " (" + String.join(", ",
+                    ((List<Map<String, Object>>) d.get("ownColumns")).stream().map(x -> (String) x.get("column")).toList()) + ")"
+                    : (String) d.get("label");
+            BigDecimal md = d.get("measureDelta") == null ? null : CellComparer.parse((String) d.get("measureDelta"));
+            String share = md == null || pd == null || pd.signum() == 0 ? null : ResultViews.pctOf(md, pd);
+            t.put("driverId", d.get("driverId"));
+            t.put("kind", kind);
+            t.put("label", lbl);
+            t.put("count", d.get("count"));
+            t.put("measureDelta", d.get("measureDelta"));
+            t.put("sharePct", share);
+            if (d.get("annotation") != null) t.put("annotation", d.get("annotation"));
+            top.add(t);
+            if (parts.size() < 3) {
+                int n = ((Number) d.get("count")).intValue();
+                parts.add(lbl + " (" + n + (n == 1 ? " row" : " rows") + (md == null || measure == null ? "" : ", " + measure + " " + signed(md))
+                        + (share == null ? "" : ", " + share + "%") + ")");
+            }
+        }
+        String label = "Explained by linked " + feedName(l.to) + ": " + String.join("; ", parts)
+                + (drivers.size() > parts.size() ? "; +" + (drivers.size() - parts.size()) + " more cause" + (drivers.size() - parts.size() == 1 ? "" : "s") : "");
+        if (rec != null) {
+            BigDecimal un = CellComparer.parse((String) rec.get("unexplained"));
+            if (un != null && un.abs().compareTo(BigDecimal.valueOf(Math.max(0.01, tolerance(feed, measure)))) > 0)
+                label += "; " + measure + " " + signed(un) + " not accounted for by the linked rows";
+        }
+        // columns of the aggregate row that its detail rows do not have (counts, averages, capital): changed with them,
+        // not an own input change
+        if (!own.isEmpty()) label += "; also changed on " + feedName(feed) + " (not in " + feedName(l.to) + "): " + String.join(", ", own);
+        cj.put("kind", "LINKED_CHANGE");
+        cj.put("driverId", linkedId(l));
+        cj.put("link", l.id);
+        cj.put("linkedFeed", l.to);
+        cj.put("linkedFeedName", feedName(l.to));
+        cj.put("measure", measure);
+        cj.put("parentDelta", rec == null ? null : rec.get("parentDelta"));
+        cj.put("linkedDrivers", top);
+        cj.put("ownInputColumns", List.of());
+        cj.put("otherChangedColumns", own);
+        cj.put("label", label);
+    }
+
+    private static String signed(BigDecimal d) { return (d.signum() > 0 ? "+" : "") + CellComparer.plain(d); }
 
     /** Effective review status of a row (null without annotations). */
     public ReviewSnapshot.Effective effective(String feed, Entry e) {

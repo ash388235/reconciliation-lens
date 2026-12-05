@@ -88,17 +88,41 @@ public class DiffResult {
         return match ? "MATCH" : "DIFF";
     }
 
-    /** Overall data-quality verdict: ERRORS (bad rows or unparseable values), WARNINGS (duplicate keys in unique-key mode, blank keys), or CLEAN. */
+    /**
+     * Overall data-quality verdict: ERRORS (bad rows, unparseable values, or a compared column of the baseline missing
+     * from the test run), WARNINGS (duplicate keys in unique-key mode, blank keys, new columns in the test run), or CLEAN.
+     */
     public String dataQuality() {
+        String rows = rowDataQuality();
+        if (rows.equals("ERRORS") || !columnsOnlyInA.isEmpty()) return "ERRORS";
+        if (rows.equals("WARNINGS") || !columnsOnlyInB.isEmpty()) return "WARNINGS";
+        return "CLEAN";
+    }
+
+    /** Data-quality verdict of the rows only (bad rows, unparseable values, duplicate / blank keys), without the schema. */
+    public String rowDataQuality() {
         if (badRowsA + badRowsB > 0 || sum(parseErrorsA) + sum(parseErrorsB) > 0) return "ERRORS";
         if ((!allowDuplicateKeys && duplicateKeysA + duplicateKeysB > 0) || blankKeysA + blankKeysB > 0) return "WARNINGS";
         return "CLEAN";
+    }
+
+    /**
+     * Schema check of the compared (not ignored, not key) columns: MISSING_COLUMNS when a column of the baseline is
+     * not in the test run (a vanished output such as rwa, or a renamed column), NEW_COLUMNS when the test run only adds
+     * columns, else OK.
+     */
+    public String schemaStatus() {
+        return !columnsOnlyInA.isEmpty() ? "MISSING_COLUMNS" : !columnsOnlyInB.isEmpty() ? "NEW_COLUMNS" : "OK";
     }
 
     /** Counts behind {@link #dataQuality()}, for the API / UI. */
     public Map<String, Object> dataQualitySummary() {
         Map<String, Object> m = new LinkedHashMap<>();
         m.put("verdict", dataQuality());
+        m.put("rowVerdict", rowDataQuality());
+        m.put("schema", schemaStatus());
+        m.put("columnsMissingInTestRun", columnsOnlyInA);
+        m.put("columnsNewInTestRun", columnsOnlyInB);
         m.put("duplicateKeysA", duplicateKeysA);
         m.put("duplicateKeysB", duplicateKeysB);
         m.put("duplicateKeysExpected", allowDuplicateKeys);

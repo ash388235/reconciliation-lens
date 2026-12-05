@@ -776,13 +776,25 @@ function exclNote(c, side) {
   if (!n) return '';
   return `<span class="excl-note" title="Unparseable values are left out of the total${side ? '' : ` (A ${fmtInt(a)}, B ${fmtInt(b)})`}: see Data quality">⚠ ${plural(n, 'value')} excluded</span>`;
 }
+/** True when a column of a feed is a numeric measure by its rule (or default type) or a known measure name. */
+function isMeasureCol(job, feedId, col) {
+  const sf = ((job.setup || {}).feeds || []).find(f => f.id === feedId);
+  const cfg = (sf && sf.config) || {};
+  const r = (cfg.columns || {})[col];
+  const type = String((r && r.type) || cfg.defaultType || '').toUpperCase();
+  return type === 'NUMERIC' || measureRank(col) < 100;
+}
 function kpisHtml(job, feedId, sum, max = 6) {
   const cols = (sum.columns || []).filter(c => c.numeric && c.totalDiff != null)
     .sort((a, b) => measureRank(a.column) - measureRank(b.column) || (+b.totalDiff !== 0) - (+a.totalDiff !== 0));
-  const shown = cols.filter(c => +c.totalDiff !== 0).concat(cols.filter(c => +c.totalDiff === 0)).slice(0, max)
+  // a measure the test run no longer has: shown as missing, never silently dropped
+  const missing = (sum.columnsOnlyInA || []).filter(c => isMeasureCol(job, feedId, c)).sort((a, b) => measureRank(a) - measureRank(b));
+  const shown = cols.filter(c => +c.totalDiff !== 0).concat(cols.filter(c => +c.totalDiff === 0)).slice(0, Math.max(1, max - missing.length))
     .sort((a, b) => measureRank(a.column) - measureRank(b.column));
-  if (!shown.length) return '';
-  return `<div class="kpis">${shown.map(c => {
+  if (!shown.length && !missing.length) return '';
+  const missTile = c => `<a class="kpi kpi-missing" href="${esc(hashFrom({v: 'feed', f: feedId}))}" style="text-decoration:none;color:inherit" title="${esc(c)} is in the baseline file but not in the test-run file, so it was not compared">
+      <div class="n">${esc(mName(c))}</div><div class="dv worse">missing in test run</div><div class="ab">column not in the test-run file · not compared</div></a>`;
+  return `<div class="kpis">${missing.map(missTile).join('')}${shown.map(c => {
     const t = tone(c.column, c.totalDiff);
     const href = hashFrom({v: 'feed', f: feedId, view: {tab: 'changed', col: +c.mismatches ? c.column : '', sort: c.column}});
     return `<a class="kpi" href="${esc(href)}" style="text-decoration:none;color:inherit" title="Rows where ${esc(c.column)} differs, biggest change first">
@@ -801,7 +813,12 @@ async function showOverview(job, seq) {
   const anyDiff = job.feeds.some(f => f.status === 'DIFF');
   const rv = job.review || {};
   const topRv = sum.review || {};
-  const headM = (sum.columns || []).filter(c => c.numeric && c.totalDiff != null).sort((a, b) => measureRank(a.column) - measureRank(b.column))[0];
+  // headline measure: one whose change is still unexplained, else one that changed, else the preferred measure
+  const ud0 = topRv.unexplainedDeltas || {};
+  const headM = (sum.columns || []).filter(c => c.numeric && c.totalDiff != null)
+    .sort((a, b) => (+(ud0[b.column] || 0) !== 0) - (+(ud0[a.column] || 0) !== 0) || (+b.totalDiff !== 0) - (+a.totalDiff !== 0) || measureRank(a.column) - measureRank(b.column))[0];
+  const schemaFeeds = job.feeds.filter(f => schemaItems(f).length);
+  const schemaN = +rv.schemaIssues || 0;
   const dqBad = job.feeds.filter(f => f.summary && f.summary.dataQuality && f.summary.dataQuality.verdict !== 'CLEAN');
   app.innerHTML = `
     <div class="pagehead"><div><h1>${esc(job.name)} <span class="badge ${anyDiff ? 'DIFF' : 'MATCH'}">${anyDiff ? 'DIFFERENCES' : 'ALL MATCH'}</span>
@@ -815,13 +832,16 @@ async function showOverview(job, seq) {
         <a class="btn ghost" data-export="/jobs/${esc(job.id)}/export${esc(qs({feed: top.id}))}" href="/api/jobs/${esc(job.id)}/export${qs({feed: top.id})}">Export ${esc(feedName(job, top.id))} to Excel</a></div>
     </div>
     <section class="reviewbar ${rv.unexplained ? 'open' : 'done'}" aria-label="Review status">
-      <div class="big"><div class="v">${fmtInt(rv.unexplained || 0)}</div><div class="l">of ${plural(rv.rowsWithIssues || 0, 'row')} with differences <b>still unexplained</b></div></div>
-      ${headM && topRv.unexplainedDeltas && topRv.unexplainedDeltas[headM.column] != null ? `<div class="big"><div class="v ${+topRv.unexplainedDeltas[headM.column] ? 'warnc' : 'better'}">${esc(fmtD(topRv.unexplainedDeltas[headM.column]))}</div>
-        <div class="l">of the ${esc(fmtD(headM.totalDiff))} ${esc(feedName(job, top.id).toLowerCase())} ${esc(mName(headM.column))} change is unexplained</div></div>` : ''}
+      <div class="big"><div class="v">${fmtInt(rv.unexplained || 0)}</div><div class="l">of ${[(rv.rowsWithIssues || 0) - schemaN || !schemaN ? plural((rv.rowsWithIssues || 0) - schemaN, 'row') + ' with differences' : '', schemaN ? plural(schemaN, 'schema change') : ''].filter(Boolean).join(' and ')} <b>still unexplained</b></div></div>
+      ${headM && +headM.totalDiff ? `<div class="big" id="head-unexpl"><div class="v ${+(ud0[headM.column] || 0) ? 'warnc' : 'better'}">${esc(fmtD(ud0[headM.column] || 0))}</div>
+        <div class="l">of the ${esc(fmtD(headM.totalDiff))} ${esc(feedName(job, top.id).toLowerCase())} ${esc(mName(headM.column))} change is unexplained</div></div>`
+        : headM && (+topRv.unexplained || 0) - (+topRv.schemaUnexplained || 0) > 0 ? `<div class="big" id="head-unexpl"><div class="v warnc">${fmtInt(topRv.unexplained - (+topRv.schemaUnexplained || 0))}</div>
+        <div class="l">${esc(feedName(job, top.id).toLowerCase())} row${topRv.unexplained - (+topRv.schemaUnexplained || 0) === 1 ? '' : 's'} still unexplained; the ${esc(mName(headM.column))} total did not change</div></div>` : ''}
       <div class="feedrev">${job.feeds.filter(f => f.summary && f.summary.review && f.summary.review.rowsWithIssues).map(f => `<a href="${esc(hashFrom({v: 'feed', f: f.id, view: {tab: 'issues', review: f.summary.review.unexplained ? 'unexplained' : ''}}))}">${esc(feedName(job, f.id))}</a> ${reviewCountHtml(f.summary.review)}`).join('<br>') || '<span class="better">No differences to review.</span>'}</div>
       <div class="spacer"></div>
       <div><div class="small muted">Sign-off</div>${signoffBadge(so, true)}<div><a href="#signoff" class="small">${so.state === 'APPROVED' ? 'View sign-off' : can('APPROVER') ? 'Approve or reject' : 'Details'}</a></div></div>
     </section>
+    ${schemaFeeds.map(f => schemaBannerHtml(job, f.id, schemaItems(f), {link: true, review: true})).join('')}
     <div id="stale"></div>
     ${dqBad.length ? `<div class="warnbox" role="alert"><b>Data quality:</b> ${dqBad.map(f => `<a href="${esc(hashFrom({v: 'feed', f: f.id}))}#dq">${esc(feedName(job, f.id))}</a> <span class="badge DQ-${esc(f.summary.dataQuality.verdict)}">${esc(f.summary.dataQuality.verdict)}</span> ${esc(dqShort(f.summary.dataQuality))}`).join(' · ')}</div>` : ''}
     <section class="panel" aria-labelledby="h-lin"><div class="panel-h"><h2 id="h-lin">Datasets and how they link</h2>
@@ -849,6 +869,7 @@ async function showOverview(job, seq) {
       </div>
     </div>`;
   requestAnimationFrame(() => drawLineageEdges(job));
+  bindAnnButtons(app, job, () => { invalidateJob(job.id); route(); });
   if ($('#savetpl')) $('#savetpl').onclick = () => saveTemplateDialog(job);
   signoffPanel($('#sopanel'), job);
   whyBlock($('#why'), job, {feed: top.id, key: null, label: 'All rows', req: {feed: top.id}}, {openFirst: true})
@@ -981,7 +1002,7 @@ async function showFeed(job, seq) {
   if (seq !== renderSeq) return;
   FV = {sum, scope, dups, dupKeys: new Set(((dups && dups.rows) || []).map(r => normKey(r.key))), sel: new Set()};
   const v = CUR.view;
-  const issues = (+sum.matchedWithDiffs || 0) + (+sum.onlyInA || 0) + (+sum.onlyInB || 0);
+  const issues = (+sum.matchedWithDiffs || 0) + (+sum.onlyInA || 0) + (+sum.onlyInB || 0) + (+sum.duplicateEqualRows || 0);
   if (!v.tab) v.tab = issues ? 'issues' : 'all';
   const isRef = job.links.some(l => l.to === fid && isLookup(job, l));
   const groupings = groupingsOf(job, fid);
@@ -1008,15 +1029,16 @@ async function showFeed(job, seq) {
       ${scoped ? 'The rows below were diffed just now.' : `So far ${plural(feed.diffedCount || sum.diffedCount || 0, 'key')} have been diffed; the counts below cover only those.`}</div>` : ''}
     ${fa ? `<div class="annline">${annBadge(fa)} Whole-dataset review: ${annText(fa)}</div>` : ''}
     ${job.feeds.length > 1 ? `<div class="panel tight">${lineageHtml(job, {compact: true, current: fid, hrefFor: f => hashFrom({v: 'feed', f: f.id})})}</div>` : ''}
+    ${!scoped ? schemaBannerHtml(job, fid, rv.schema || [], {review: true}) : ''}
     ${schemaNote(sum)}
     <div class="cards">
       ${card('Rows A / B', fmtInt(sum.rowsA) + ' / ' + fmtInt(sum.rowsB), 'all', '', 'Rows in baseline / test run')}
-      ${card('All issues', issues, 'issues', issues ? 'bad' : 'good', 'Changed, removed and added rows in one list')}
+      ${card('All issues', issues, 'issues', issues ? 'bad' : 'good', 'Changed, removed and added rows and duplicate keys in one list')}
       ${card('Changed', sum.matchedWithDiffs, 'changed', sum.matchedWithDiffs ? 'bad' : 'good', 'Keys in both runs with at least one difference')}
       ${card('Removed (only in A)', sum.onlyInA, 'onlyA', sum.onlyInA ? 'bad' : 'good')}
       ${card('Added (only in B)', sum.onlyInB, 'onlyB', sum.onlyInB ? 'bad' : 'good')}
       ${card('Unchanged', sum.matchedEqual, 'equal', 'good')}
-      <button type="button" class="card ${rv.unexplained ? 'warn' : 'good'} ${v.tab === 'issues' && v.review === 'unexplained' ? 'on' : ''}" id="card-unexpl" data-tab="issues" data-review="unexplained" title="Rows with differences whose review status is not expected or explained. Click to list them."><div class="v">${fmtInt(rv.unexplained || 0)}</div><div class="l">Unexplained of ${fmtInt(rv.rowsWithIssues || 0)}</div></button>
+      <button type="button" class="card ${rv.unexplained ? 'warn' : 'good'} ${v.tab === 'issues' && v.review === 'unexplained' ? 'on' : ''}" id="card-unexpl" data-tab="issues" data-review="unexplained" title="Rows with differences${+rv.schemaIssues ? ' and schema changes (see above)' : ''} whose review status is not expected or explained. Click to list the rows."><div class="v">${fmtInt(rv.unexplained || 0)}</div><div class="l">Unexplained of ${fmtInt(rv.rowsWithIssues || 0)}${+rv.schemaIssues ? ` <span class="small">(incl. ${plural(+rv.schemaIssues, 'schema change')})</span>` : ''}</div></button>
       ${!scoped ? card(sum.allowDuplicateKeys ? 'Keys with several rows A / B' : 'Duplicate keys A / B', fmtInt(sum.duplicateKeysA) + ' / ' + fmtInt(sum.duplicateKeysB), 'dups',
         (sum.duplicateKeysA + sum.duplicateKeysB) && !sum.allowDuplicateKeys ? 'bad' : '') : ''}
     </div>
@@ -1044,6 +1066,7 @@ async function showFeed(job, seq) {
   requestAnimationFrame(() => drawLineageEdges(job));
   $$('[data-tab]').forEach(b => b.onclick = () => setView({tab: b.dataset.tab, page: 0, col: b.dataset.tab === v.tab ? v.col : '', q: b.dataset.tab === v.tab ? v.q : '', filter: '',
     review: b.dataset.review != null ? b.dataset.review : b.dataset.tab === v.tab ? v.review : ''}));
+  bindAnnButtons(app, job, () => { invalidateJob(job.id); route(); });
   const fb = $('[data-ann-feed-all]');
   if (fb) fb.onclick = () => annotateDialog(job, {type: 'FEED', feed: fid, label: 'the whole ' + feedName(job, fid).toLowerCase() + ' dataset'}, () => { invalidateJob(job.id); route(); });
   const renderCols = all => {
@@ -1088,6 +1111,8 @@ const dqShort = dq => {
   if ((+dq.badRowsA || 0) + (+dq.badRowsB || 0)) p.push(plural((+dq.badRowsA || 0) + (+dq.badRowsB || 0), 'malformed row'));
   if ((+dq.parseErrorsA || 0) + (+dq.parseErrorsB || 0)) p.push(plural((+dq.parseErrorsA || 0) + (+dq.parseErrorsB || 0), 'unparseable value'));
   if ((+dq.blankKeysA || 0) + (+dq.blankKeysB || 0)) p.push(plural((+dq.blankKeysA || 0) + (+dq.blankKeysB || 0), 'blank key'));
+  if ((dq.columnsMissingInTestRun || []).length) p.push(plural(dq.columnsMissingInTestRun.length, 'column') + ' missing from the test run (' + dq.columnsMissingInTestRun.join(', ') + ')');
+  if ((dq.columnsNewInTestRun || []).length) p.push(plural(dq.columnsNewInTestRun.length, 'new column') + ' in the test run (' + dq.columnsNewInTestRun.join(', ') + ')');
   return p.join(', ');
 };
 
@@ -1107,6 +1132,8 @@ function dqPanelHtml(job, sum, dq, dups) {
       <tr><td>Rows with the wrong number of fields</td>${ab(dq.badRowsA, dq.badRowsB)}</tr>
       <tr><td>Rows with a blank key</td>${ab(dq.blankKeysA, dq.blankKeysB)}</tr>
       <tr><td>Unparseable values</td>${ab(dq.parseErrorsA, dq.parseErrorsB)}</tr>
+      ${(dq.columnsMissingInTestRun || []).length || (dq.columnsNewInTestRun || []).length ? `<tr><td>Columns in one file only (schema change)</td>
+        <td class="num ${(dq.columnsMissingInTestRun || []).length ? 'worse' : ''}">${esc((dq.columnsMissingInTestRun || []).join(', ') || '0')}</td><td class="num">${esc((dq.columnsNewInTestRun || []).join(', ') || '0')}</td></tr>` : ''}
       </tbody></table>
       ${pe.length ? `<h3 style="margin-top:10px">Unparseable values by column</h3><table class="dqt"><thead><tr><th>Column</th><th>Type / rule</th><th class="num">A</th><th class="num">B</th></tr></thead><tbody>
         ${pe.map(([c, n]) => `<tr><td><b>${esc(c)}</b></td><td class="small muted">${esc(col(c).rule || col(c).type || '')}</td>${ab(n.A, n.B)}</tr>`).join('')}</tbody></table>
@@ -1173,10 +1200,30 @@ function subjectSummary(job, feed, x, withTitle) {
   </div>`;
 }
 
+/** Schema changes of a feed from its review counts (summary.review.schema). */
+const schemaItems = f => ((f.summary || {}).review || {}).schema || [];
+/**
+ * Banner for schema changes of one feed: compared columns missing from the test run (issues until reviewed) and new
+ * columns (warnings, or issues when the feed counts them). opts.link: link the feed name; opts.review: review buttons.
+ */
+function schemaBannerHtml(job, fid, schema, opts = {}) {
+  if (!schema || !schema.length) return '';
+  const miss = schema.filter(x => x.change === 'MISSING_IN_TEST_RUN'), add = schema.filter(x => x.change !== 'MISSING_IN_TEST_RUN');
+  const open = schema.filter(x => x.counted && !x.explained).length;
+  const name = feedName(job, fid);
+  const item = x => `<span class="chip schema-col">${esc(x.column)}</span>${annBadge(x.annotation)}${opts.review && (x.counted || !x.explained)
+    ? ` <button type="button" class="btn small ghost" data-ann-schema="${esc(x.column)}" data-ann-feed="${esc(fid)}" data-ann-label="${esc(name + ' column ' + x.column)}" ${annDisabled(job)}>Review…</button>` : ''}`;
+  return `<div class="${open ? 'warnbox' : 'checkbox small'} schema-banner" role="${open ? 'alert' : 'status'}" data-schema-feed="${esc(fid)}">
+    <b>Schema change in ${opts.link ? `<a href="${esc(hashFrom({v: 'feed', f: fid}))}">${esc(name)}</a>` : esc(name)}.</b>
+    ${miss.length ? `${miss.length === 1 ? 'A column' : plural(miss.length, 'column')} of the baseline ${miss.length === 1 ? 'is' : 'are'} <b>missing from the test run</b>: ${miss.map(item).join(' ')}.
+      ${miss.length === 1 ? 'It was' : 'They were'} not compared, so differences in ${miss.length === 1 ? 'it' : 'them'} are unknown (a renamed column shows as one missing and one new column).` : ''}
+    ${add.length ? `<div>${add.some(x => x.counted) ? 'New' : 'New (warning)'} in the test run: ${add.map(item).join(' ')}</div>` : ''}
+    ${open ? `<div class="small">Each counts as an unexplained issue until it is reviewed: review it as <b>Expected</b> if the schema change is intended, or as a <b>Defect</b>.</div>` : ''}
+  </div>`;
+}
+
 function schemaNote(s) {
   const parts = [];
-  if (s.columnsOnlyInA && s.columnsOnlyInA.length) parts.push('Columns only in the baseline: ' + s.columnsOnlyInA.map(c => `<span class="chip">${esc(c)}</span>`).join(''));
-  if (s.columnsOnlyInB && s.columnsOnlyInB.length) parts.push('Columns only in the test run: ' + s.columnsOnlyInB.map(c => `<span class="chip">${esc(c)}</span>`).join(''));
   if (s.columnsIgnored && s.columnsIgnored.length) parts.push('<span class="muted">Not compared:</span> ' + s.columnsIgnored.map(c => `<span class="chip">${esc(c)}</span>`).join(''));
   if (s.truncated) parts.push(`<b>Detail rows were capped</b> at ${fmtInt(s.detailRowsKept || 0)} kept rows (counts, totals and column statistics are exact; any row can still be looked up in the source). ` +
     (s.detailRowBudget ? 'The cap came from the memory budget for this feed\'s width: give the server more heap or raise recon.engine.detail-memory-fraction.' : 'Raise recon.engine.max-detail-rows to keep more.'));
@@ -1441,6 +1488,11 @@ async function showRow(job, seq) {
   } else if (rootCauses.length) {
     const roots = [...new Map(rootCauses.map(ch => { const s = ch.steps[ch.steps.length - 1]; return [s.feed + SEP + s.rawKey, s]; })).values()];
     headline = `${plural(changes.length, 'field')} changed. Traced to ${roots.map(s => `<b>${esc(feedName(job, s.feed))} ${esc(s.key)}</b> (${esc((s.changes || []).map(c => c.column).join(', ') || statusTxt(s.status))})`).join(' and ')}.`;
+  } else if (exp.cause && exp.cause.kind === 'LINKED_CHANGE') {
+    const ld = exp.cause.linkedDrivers || [];
+    headline = `${plural(changes.length, 'field')} changed, explained by the linked <b>${esc(exp.cause.linkedFeedName || feedName(job, exp.cause.linkedFeed))}</b> rows
+      (not by an own change of this row)${ld.length ? ': ' + ld.slice(0, 3).map(d => `<b>${esc(d.label)}</b>${d.sharePct != null ? ` (${esc(fmtN(d.sharePct, 1))}%)` : ''}`).join(', ') + (ld.length > 3 ? ', …' : '') : ''}.
+      ${(exp.cause.otherChangedColumns || []).length ? `Also changed on this row (columns the linked rows do not have): ${esc(exp.cause.otherChangedColumns.join(', '))}. ` : ''}See below.`;
   } else if (chainLinks.some(le => le.drivers && le.drivers.length)) {
     headline = `${plural(changes.length, 'field')} changed. See below how the linked ${chainLinks.map(le => esc(feedName(job, le.feed).toLowerCase())).join(', ')} explain it.`;
   } else if (changes.length && (exp.unaffectedBy || []).length) {
@@ -1486,7 +1538,10 @@ async function showRow(job, seq) {
         ${rootCauses.map(ch => `<div class="chain">${stepBox(job, subjStep, 'subject')}${ch.steps.map((s, j) => linkArrow(linkLabel(job, j ? ch.steps[j - 1].feed : fid, s.feed)) + stepBox(job, s, j === ch.steps.length - 1 ? 'root' : '')).join('')}</div>`).join('')}` : ''}
       ${chainLinks.length ? `<h3 style="margin-top:12px">Explained by linked rows</h3><div id="rwhy"></div>` : ''}
       <div id="upstream"></div>
-      ${!rootCauses.length && !chainLinks.length ? `<div class="empty">${status === 'DIFF' ? 'No linked dataset of this row changed. The difference comes from the row itself (its own inputs or calculation).' : 'Nothing to trace for a row that exists on one side only. Check the linked data on the right.'}</div>` : ''}
+      ${!rootCauses.length && !chainLinks.length ? `<div class="empty">${status !== 'DIFF' ? 'Nothing to trace for a row that exists on one side only. Check the linked data on the right.'
+        : (exp.unaffectedBy || []).length ? `Linked reference data changed (${exp.unaffectedBy.map(u => esc(feedName(job, u.feed) + ' ' + dispKey(u.key))).join(', ')}), but the columns of this row that depend on it did not move, so it is not the cause.
+          The difference comes from the row itself (its own inputs${exp.cause && (exp.cause.ownInputColumns || []).length ? ': ' + esc(exp.cause.ownInputColumns.join(', ')) : ''}, or its calculation).`
+        : `No linked dataset of this row changed. The difference comes from the row itself (its own inputs${exp.cause && (exp.cause.ownInputColumns || []).length ? ': ' + esc(exp.cause.ownInputColumns.join(', ')) : ''}, or its calculation).`}</div>` : ''}
     </section>` : ''}`;
   const refresh = () => { invalidateJob(job.id); route(); };
   bindAnnButtons(app, job, refresh);

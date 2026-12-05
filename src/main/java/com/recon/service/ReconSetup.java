@@ -45,6 +45,15 @@ public class ReconSetup {
          * docs/USER_GUIDE.md, "How causes are attributed").
          */
         public List<String> derivedColumns;
+        /**
+         * Columns only in the test run (not ignored): WARN (default) shows them as a schema warning without counting
+         * them as an issue; ERROR counts each as an unexplained schema issue (like a column missing from the test run).
+         * A compared column missing from the test run is always a schema issue.
+         */
+        public String newColumns;
+
+        /** True when new test-run columns count as schema issues (newColumns = ERROR). */
+        public boolean newColumnsAreIssues() { return newColumns != null && newColumns.trim().equalsIgnoreCase("ERROR"); }
     }
 
     public static class Link {

@@ -32,6 +32,14 @@ The button at the right of the header shows your name and roles.
   explain the root row or see the impact of all changes of that reference data.
 - **Shares are of the net change.** Causes can push in opposite directions, so one cause can be more than 100% of the
   net change and the shares do not add up to 100%. When that happens a one-line note (with a tooltip) says so.
+- **Schema change** (red banner, under the review bar): a column the baseline compares is **missing from the test
+  run** (dropped, or renamed: a rename shows as one missing and one new column). The banner names the columns per
+  dataset; the column cannot be compared, so the dataset is never *MATCH*, its data quality is *ERRORS*, and each
+  missing column counts as one **unexplained issue** until it is reviewed (**Review…** next to the column: *Expected* if
+  the schema change is intended, *Defect* if not; tick *Also save as a rule* in a template run to accept the same change
+  in later runs). A headline measure that is missing shows a tile *RWA – missing in test run* instead of disappearing.
+  Columns that are only **new in the test run** are shown as a warning (data quality *WARNINGS*, not counted as an
+  issue); set `newColumns: "ERROR"` on the dataset to count them too.
 - **Possible stale data** (red): a reference row changed its own values (e.g. collateral COL0021's haircut) but none of
   the rows using it changed the columns that depend on it, so they may not have been recalculated. **Worth a check**
   (blue, lower priority): the reference row only changed because of other reference data upstream, and its users did
@@ -56,6 +64,11 @@ A row is blamed on a changed reference row only when the reference change actual
   - **Reference data**: only dependent / calculated columns moved, and a changed reference row explains them.
   - **Own change**: input columns of the row itself changed (e.g. `risk_weight_pct`) and no linked reference change
     reached it. The cause is named by those columns, e.g. `OWN:risk_weight_pct,rwa`.
+  - **Explained by linked rows** (*linked change*, aggregate rows such as a portfolio): the row's change comes from its
+    linked detail rows (its trades), so it is never called an own change. The label lists the top causes of those rows
+    with their share of the row's change, e.g. *Explained by linked basel_trades: collateral COL0013: eligible Y → N
+    (1 row, rwa +2760215.39, 97.34%); …*, and names any changed columns the detail rows do not have (counts, averages).
+    The row page, `/explain` and the Excel export use the same wording (driver id `LINKED:trades`).
   - **Reference + own change** (*mixed*): both happened on the same row. The change is shown in full on this cause,
     not split between the parts. The row is explained when its reference root causes are reviewed **and** its own
     change is (a review of the matching own-change cause, or of the row), or when this cause is reviewed as a whole.
@@ -95,6 +108,9 @@ review supersedes the previous one and the history is kept (*History* on a row).
 Badges show the effective review of each row and cause (*Expected · cause* means it comes from the cause review), and
 counts like *3 of 10 unexplained*. The review bar and the "still unexplained" box update immediately.
 
+- **Schema changes** are reviewed on the banner of the overview or the dataset page (one review per column). They are
+  part of the *unexplained* count (the review bar says e.g. *1 schema change still unexplained*), so a run that lost a
+  column is never shown as *No differences*.
 - **Explained via its children**: an aggregate row (a portfolio) with no review of its own counts as explained when every
   child row with a difference (its trades) is expected or explained and the children's changes add up to its change
   (within tolerance). Its badge says *via its explained child rows*. A review on the portfolio itself always wins.
@@ -108,20 +124,22 @@ counts like *3 of 10 unexplained*. The review bar and the "still unexplained" bo
 
 The **Review and sign-off** panel on the overview shows the state, who signed and the history. An approver can
 **Approve and lock** (if differences are still unexplained, a dialog names how many rows and how much of the headline
-measure, e.g. *RWA +1,192,512.99 of +4,438,701.52 unexplained in Basel portfolio*) or **Reject** (comment required).
+measure, e.g. *RWA +1,192,512.99 of +4,438,701.52 unexplained in Basel portfolio*, and how many of them are reviewed as
+**Defect** or are schema changes) or **Reject** (comment required).
 An approved run is locked: reviews are disabled until an approver rejects it. With four-eyes on, the person who ran the
 reconciliation sees why they cannot sign it off.
 
 ## 6. Data quality
 
-Each dataset gets a verdict, **CLEAN**, **WARNINGS** (duplicate keys in unique-key mode, blank keys) or **ERRORS**
-(rows with the wrong number of fields, unparseable values). The panel lists the encoding each file was read with,
+Each dataset gets a verdict, **CLEAN**, **WARNINGS** (duplicate keys in unique-key mode, blank keys, columns new in
+the test run) or **ERRORS** (rows with the wrong number of fields, unparseable values, a compared column missing from
+the test run: see *Schema change* in section 2). The panel lists the encoding each file was read with,
 duplicate keys with their side (A / B) and source line numbers, malformed rows, blank keys, unparseable values per
 column and sample unparseable values (side, column, key, line, value). Nothing is silently dropped or guessed.
 
 - **Duplicate keys are issues.** In unique-key mode only the first row of a duplicated key is compared; the key shows
   as *duplicate key* in the grid and in **All issues** (also when its first rows are equal), counts as unexplained until
-  reviewed, and is listed in the Excel export. Tick **Key is not unique** to consolidate such rows instead.
+  reviewed, is counted on the **All issues** tab and card, and is listed in the Excel export. Tick **Key is not unique** to consolidate such rows instead.
 - **Totals exclude unparseable values**, and say so: *⚠ 3 values excluded* next to the total of that column and on
   the headline measure.
 - **CSV vs Excel**: typed numbers in an Excel sheet are read with the decimal separator of the column (or dataset), so a
@@ -187,13 +205,19 @@ newest first with who ran them, the template and the sign-off state; admins can 
 Every view has an **Export to Excel** button for the dataset or scope on screen. The workbook is review evidence:
 numbers are real numbers; a cover sheet with the run, files (SHA-256), sign-off state and history, review counts and
 unexplained amounts; and per difference row its status, review, where the review came from (row / cause / root cause /
-dataset / children / rule), comment, ticket, reviewer, time, rule id and root cause. The download is made by the page
+dataset / children / rule), comment, ticket, reviewer, time, rule id and root cause. A **Causes** sheet lists the drivers
+(cause, kind, rows, measure change, share of the change, review state) for the whole dataset and, for an aggregate
+dataset such as the portfolio, for each changed row; a **Schema Changes** sheet lists missing / new columns and their
+review. The download is made by the page
 itself, so with security off it is attributed to the name you set.
 
 ## 10. CLI verdicts
 
-`--cli` runs write `summary.json` with one **verdict**: `MATCH` (no differences), `ALL_DIFFERENCES_EXPLAINED` (every
-difference reviewed, e.g. by template rules), `WITHIN_THRESHOLDS` (unexplained differences, but within the thresholds
-file; the reasons say which), or a failure: `FAIL_UNEXPLAINED`, `FAIL_THRESHOLD`, `FAIL_DATA_QUALITY` (exit code 1),
-`ERROR` (exit code 2). Data-quality findings fail the run unless the thresholds allow them:
+`--cli` runs write `summary.json` with one **verdict**: `MATCH` (no differences, no schema change),
+`ALL_DIFFERENCES_EXPLAINED` (every difference reviewed, e.g. by template rules), `WITHIN_THRESHOLDS` (unexplained
+differences within the thresholds file, an allowed schema change, or a new-column warning; the reasons say which), or a
+failure: `FAIL_SCHEMA` (a compared column is missing from the test run and not reviewed as expected),
+`FAIL_DATA_QUALITY`, `FAIL_UNEXPLAINED`, `FAIL_THRESHOLD` (exit code 1), `ERROR` (exit code 2). A schema change fails
+the run unless the thresholds say `{"allowSchemaChange": true}`; new test-run columns only fail with
+`{"allowNewColumns": false}`. `summary.json` lists them under `schemaChanges`. Data-quality findings fail the run unless the thresholds allow them:
 `{"allowDataQuality": "WARNINGS"}` (or `"ERRORS"`, or per dataset `{"trades": "WARNINGS", "*": "NONE"}`).

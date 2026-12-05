@@ -368,6 +368,124 @@ class ReviewTemplateAuditTest {
         }
     }
 
+    /**
+     * A compared column missing from the test run is a schema issue: unexplained until reviewed (SCHEMA target), data
+     * quality ERRORS, in the export; a review saved as a rule accepts the same schema change in later template runs.
+     */
+    @Test
+    void schemaChangeIsReviewableAndCarriedByRules() throws Exception {
+        Node n = node(false);
+        ReconSetup s = new ReconSetup();
+        s.name = "positions";
+        ReconSetup.Feed f = new ReconSetup.Feed();
+        f.id = "pos";
+        f.config = new com.recon.engine.FeedConfig();
+        f.config.name = "pos";
+        f.config.delimiter = ";";
+        f.config.keyColumns = new ArrayList<>(List.of("id"));
+        f.config.columns.put("qty", com.recon.engine.ColumnRule.of(com.recon.engine.ColumnRule.Type.NUMERIC));
+        f.config.columns.put("rwa", com.recon.engine.ColumnRule.of(com.recon.engine.ColumnRule.Type.NUMERIC));
+        s.feeds.add(f);
+        TemplateService.SaveRequest sr = new TemplateService.SaveRequest();
+        sr.name = "Schema";
+        sr.setup = s;
+        CurrentUser.as("admin", () -> n.templates().save(sr));
+        String base = "id;qty;rwa\nA1;5;100\nA2;10;200\n";
+
+        ReconJob day1 = runTpl(n, "Schema", base, "id;qty\nA1;5\nA2;10\n");
+        assertEquals("DIFF", day1.feedStatus("pos"), "never MATCH when a compared column vanished");
+        assertEquals("ERRORS", day1.result("pos").dataQuality());
+        assertEquals("CLEAN", day1.result("pos").rowDataQuality());
+        Map<String, Object> c1 = n.review().counts(day1, "pos", ResultViews.Scope.ALL);
+        assertEquals(1L, c1.get("unexplained"));
+        assertEquals(1L, c1.get("schemaUnexplained"));
+        assertEquals(1L, c1.get("rowsWithIssues"));
+        @SuppressWarnings("unchecked") Map<String, Object> sc = ((List<Map<String, Object>>) c1.get("schema")).get(0);
+        assertEquals("rwa", sc.get("column"));
+        assertEquals("MISSING_IN_TEST_RUN", sc.get("change"));
+        assertThrows(NoSuchElementException.class, () -> CurrentUser.as("carol", () -> n.review().annotate(day1, ann("SCHEMA", "pos", "qty", null, "EXPECTED", "x"))));
+
+        ReviewService.AnnotationRequest a = ann("SCHEMA", "pos", "rwa", null, "EXPECTED", "rwa moved to the capital feed, R-2026.12", "RISK-7");
+        a.saveAsRule = true;
+        CurrentUser.as("carol", () -> n.review().annotate(day1, a));
+        Map<String, Object> c1b = n.review().counts(day1, "pos", ResultViews.Scope.ALL);
+        assertEquals(0L, c1b.get("unexplained"));
+        java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
+        ExcelExporter.write(day1, "pos", ResultViews.Scope.ALL, null, n.review().snapshot(day1.id), c1b, bos);
+        try (var wb = new org.apache.poi.xssf.usermodel.XSSFWorkbook(new java.io.ByteArrayInputStream(bos.toByteArray()))) {
+            var row = wb.getSheet("Schema Changes").getRow(1);
+            assertEquals("rwa", row.getCell(0).getStringCellValue());
+            assertEquals("EXPECTED", row.getCell(4).getStringCellValue());
+            assertEquals("RISK-7", row.getCell(7).getStringCellValue());
+        }
+
+        // next run: the same column missing again is accepted by the rule; the rule never hides another change
+        ReconJob day2 = runTpl(n, "Schema", base, "id;qty\nA1;5\nA2;10\n");
+        assertEquals(0L, n.review().counts(day2, "pos", ResultViews.Scope.ALL).get("unexplained"));
+        ReconJob day3 = runTpl(n, "Schema", base, "id;qty;rwa;floor\nA1;5;100;1\nA2;10;200;1\n");
+        Map<String, Object> c3 = n.review().counts(day3, "pos", ResultViews.Scope.ALL);
+        assertEquals(0L, c3.get("unexplained"), "a new column is a warning, not an issue, by default");
+        assertEquals("WARNINGS", day3.result("pos").dataQuality());
+        assertEquals("NEW_IN_TEST_RUN", ((List<Map<String, Object>>) c3.get("schema")).get(0).get("change"));
+    }
+
+    /** A portfolio row is explained by its linked trades (never "own change"), in /explain and in the Excel export. */
+    @Test
+    @SuppressWarnings("unchecked")
+    void parentRowsAreExplainedByLinkedRows() throws Exception {
+        Node n = node(false);
+        ReconJob job = demo(n, "alice");
+        ReconGraph g = new ReconGraph(job, n.review().snapshot(job.id));
+        Map<String, Object> cause = (Map<String, Object>) g.explain("portfolio", "P003", null).get("cause");
+        assertEquals("LINKED_CHANGE", cause.get("kind"), cause.toString());
+        assertEquals("LINKED:trades", cause.get("driverId"));
+        String label = (String) cause.get("label");
+        assertTrue(label.startsWith("Explained by linked basel_trades: ") && label.contains("SEC0005") && label.contains("risk_weight_pct"), label);
+        assertEquals(List.of(), cause.get("ownInputColumns"));
+        List<Map<String, Object>> ld = (List<Map<String, Object>>) cause.get("linkedDrivers");
+        assertEquals("OWN:risk_weight_pct,rwa", ld.get(0).get("driverId"));
+        assertNotNull(ld.get(0).get("sharePct"));
+        // a trade's own change names its inputs, not the calculated rwa
+        assertEquals(List.of("risk_weight_pct"), ((Map<String, Object>) g.explain("trades", "TRD0000133", "rwa").get("cause")).get("ownInputColumns"));
+
+        java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
+        ExcelExporter.write(job, "portfolio", ResultViews.Scope.ALL, null, n.review().snapshot(job.id),
+                n.review().counts(job, "portfolio", ResultViews.Scope.ALL), bos);
+        try (var wb = new org.apache.poi.xssf.usermodel.XSSFWorkbook(new java.io.ByteArrayInputStream(bos.toByteArray()))) {
+            var diffs = wb.getSheet("Differences");
+            List<String> head = new ArrayList<>();
+            diffs.getRow(0).forEach(c -> head.add(c.getStringCellValue()));
+            int cc = head.indexOf("root cause / driver"), id = head.indexOf("driver id");
+            Map<String, String> byKey = new HashMap<>();
+            for (var row : diffs) if (row.getRowNum() > 0) {
+                String c = row.getCell(cc).getStringCellValue();
+                assertFalse(c.startsWith("Own change"), row.getCell(0) + ": " + c);
+                byKey.put(row.getCell(0).getStringCellValue(), c);
+                if (c.startsWith("Explained by linked")) assertEquals("LINKED:trades", row.getCell(id).getStringCellValue());
+            }
+            for (String p : List.of("P001", "P002", "P003")) assertTrue(byKey.get(p).startsWith("Explained by linked basel_trades"), p + ": " + byKey.get(p));
+            assertTrue(byKey.get("P001").contains("COL0013"), byKey.get("P001"));
+            var causes = wb.getSheet("Causes");
+            assertNotNull(causes, "Causes sheet");
+            List<String> ch = new ArrayList<>();
+            causes.getRow(0).forEach(c -> ch.add(c.getStringCellValue()));
+            assertEquals(List.of("scope", "linked dataset", "driver id", "kind", "cause", "rows", "measure", "measure delta", "share of change %",
+                    "review", "unexplained rows", "rows with issues"), ch);
+            boolean whole = false, p3 = false;
+            for (var row : causes) {
+                if (row.getRowNum() == 0) continue;
+                String scope = row.getCell(0).getStringCellValue(), driver = row.getCell(2).getStringCellValue();
+                if (scope.equals("Whole feed") && driver.equals("REF:collateral/COL0013")) {
+                    whole = true;
+                    assertEquals(3, (int) row.getCell(5).getNumericCellValue());
+                    assertTrue(row.getCell(8).getNumericCellValue() > 50, "COL0013 is most of the RWA change");
+                }
+                if (scope.endsWith("P003") && driver.equals("OWN:risk_weight_pct,rwa")) p3 = true;
+            }
+            assertTrue(whole && p3, "whole-feed and per-portfolio causes");
+        }
+    }
+
     @Test
     void placeholdersInTemplateSources() {
         Template t = new Template();

@@ -118,6 +118,12 @@ public final class ResultViews {
         m.put("onlyInA", onlyA);
         m.put("onlyInB", onlyB);
         m.put("cellDiffs", cells);
+        // unique-key mode: keys with several rows whose first rows are equal are issues too ("All issues" lists them)
+        long dupEqual = 0;
+        if (sc.all()) { for (DiffResult.RowDiff d : r.equalRows) if (d.duplicate()) dupEqual++; }
+        else for (Entry e : rows(ix, sc)) if (e.kind() == Kind.EQUAL && e.duplicate()) dupEqual++;
+        m.put("duplicateEqualRows", dupEqual);
+        m.put("rowsWithIssues", withDiffs + onlyA + onlyB + dupEqual);
         List<Map<String, Object>> cols = new ArrayList<>();
         for (int i = 0; i < n; i++) {
             Map<String, Object> c = new LinkedHashMap<>();

@@ -59,7 +59,7 @@ Uploads are hashed (SHA-256) while they are written; the hash is recorded with e
 ## 3. Reconciliations (jobs)
 
 ### POST /api/jobs
-Body: `ReconSetup` (`name, feeds[{id, config, baseline, testrun, onDemand, derivedColumns?}], links[{id, from, to, fromColumns, toColumns, label, dependentColumns?}]`).
+Body: `ReconSetup` (`name, feeds[{id, config, baseline, testrun, onDemand, derivedColumns?, newColumns?}], links[{id, from, to, fromColumns, toColumns, label, dependentColumns?}]`).
 
 - `links[].dependentColumns` (lookup links only, i.e. `toColumns` = the key of `to`): columns of the `from` row
   computed from the referenced row (a trade's `collateral_value` for its collateral). A row is attributed to a changed
@@ -67,6 +67,9 @@ Body: `ReconSetup` (`name, feeds[{id, config, baseline, testrun, onDemand, deriv
   whose referenced row changed (minus the link and key columns); if none, same-named columns.
 - `feeds[].derivedColumns`: columns calculated from the row's inputs and its references (`rwa`, `ead`); never
   counted as the row's own change. Null = inferred: columns that change in at least 50% of the reference-driven rows.
+- `feeds[].newColumns`: `WARN` (default) or `ERROR`. Columns only in the test run (not ignored) are a schema warning
+  by default (shown, data quality WARNINGS, not counted as an issue); `ERROR` counts each one as an unexplained schema
+  issue. A compared column of the baseline that is missing from the test run is always a schema issue (see summary).
 Sources: upload id, server path under `recon.input-root`, or `s3://bucket/key`. Role ANALYST. The caller is
 recorded as `runBy`. Returns the job (short form, below). `template`/`templateVersion` in the body are ignored (use
 template runs).
@@ -126,8 +129,13 @@ Params: `feed`, scope parameters. Fields:
 status, rowsA, rowsB, rowCountDiff, matchedKeys, matchedEqual, matchedWithDiffs, onlyInA, onlyInB, cellDiffs,
 columns[]` (`column, rule, numeric, mismatches, matchPct`, numeric columns with totals: `totalA, totalB, totalDiff,
 totalDiffPct`; engine fields such as `type`, `rollup`, `parseErrorsA/B` when present).
+Every summary: `duplicateEqualRows` (duplicate keys whose compared rows are equal) and `rowsWithIssues` (changed +
+removed + added + `duplicateEqualRows`: what the *All issues* tab lists).
 Whole feed only: `duplicateKeysA, duplicateKeysB, matchedDuplicateKeys` (duplicated keys whose compared rows are
-equal; they are issues too), `partitions, threads, elapsedMs, truncated` and `dataQuality`: verdict, counts per side
+equal; they are issues too), `partitions, threads, elapsedMs, truncated` and `dataQuality`: `verdict` (`ERRORS` for
+malformed rows, unparseable values **or a compared column missing from the test run**; `WARNINGS` for duplicate /
+blank keys or new test-run columns; else `CLEAN`), `rowVerdict` (the same without the schema), `schema`
+(`MISSING_COLUMNS`, `NEW_COLUMNS` or `OK`), `columnsMissingInTestRun[]`, `columnsNewInTestRun[]`, counts per side
 and `parseErrorSamples[{side (A/B), column, key, line, value}]`, `badRows[{side, line, fields, expected}]` (up to 200
 each, `parseErrorSamplesTruncated`, `badRowsTruncated`). Totals of a numeric column leave out unparseable values;
 `columns[].parseErrorsA/B` say how many. An on-demand feed's whole-feed summary has `status` `ON_DEMAND` and
@@ -145,6 +153,11 @@ Scoped only: `groups` (display values, first 200), `groupsTotal`.
 | `unexplainedDeltas` | `{column: "B-A sum"}` over unexplained rows, for columns whose rollup is SUM (ratio columns are left out) |
 | `truncated` | detail rows were capped, counts cover stored rows only |
 | `feedAnnotation` | FEED-level annotation (Effective, see section 5) or null |
+| `schema[]` | whole feed only: schema changes `{column, change (MISSING_IN_TEST_RUN \| NEW_IN_TEST_RUN), severity (ERROR \| WARNING), counted, explained, annotation}`. A compared column missing from the test run (dropped, or renamed: one missing + one new) is always `counted`; a new column only with `newColumns: ERROR` |
+| `schemaIssues`, `schemaUnexplained` | counted schema changes, and those not reviewed EXPECTED / EXPLAINED. They are included in `rowsWithIssues` / `unexplained` (so a run with a vanished column is never "no differences") |
+
+`GET /api/jobs/{id}/review` (and the job's `review`) also has `schemaIssues`, `schemaUnexplained` and `defects` (issues
+reviewed DEFECT) over all feeds.
 
 ### GET|POST /api/jobs/{id}/rows
 Params: `feed`, `tab` (`compare` default, `issues`, `onlyA`, `onlyB`, `dups`, `groups`), scope parameters,
@@ -199,8 +212,14 @@ Top level: `feed, feedName, links[]`; row-level also `key, rawKey, status, chang
 rootCauses[] (chains), usedBy[], cause, unaffectedBy[]`; multi-row also `keys[]` (raw keys found) and `scopeRows`;
 on-demand info.
 
-- `cause` (row-level, changed rows): `{kind (REFERENCE_CHANGE | OWN_CHANGE | MIXED), driverId, ownInputColumns[],
-  rootCauses[], rootChanges[], label}`.
+- `cause` (row-level, changed rows): `{kind (REFERENCE_CHANGE | OWN_CHANGE | MIXED | LINKED_CHANGE), driverId,
+  ownInputColumns[], rootCauses[], rootChanges[], label}`. `ownInputColumns` never lists calculated (derived) columns
+  such as `rwa` (unless only those changed). **LINKED_CHANGE**: an aggregate row (a portfolio) whose change comes from
+  its linked detail rows (its trades) rather than an own change: `driverId` `LINKED:<detail feed>`, `link`,
+  `linkedFeed`, `linkedFeedName`, `measure`, `parentDelta`, `linkedDrivers[{driverId, kind, label, count,
+  measureDelta, sharePct, annotation?}]` (top 5 by measure change), `otherChangedColumns[]` (changed columns the detail
+  rows do not have, e.g. `trade_count`, `capital_requirement`), and a `label` such as *Explained by linked
+  basel_trades: collateral COL0013: eligible Y → N (3 rows, rwa +3246188.52, 73.13%); …*.
 - `unaffectedBy[]`: referenced rows that changed but did not reach this row (none of the link's dependent columns
   moved): `{link, feed, feedName, key, rawKey, status, changes[], dependentColumns[]}`.
 - `usedBy[]` (rows referenced by other feeds): `{link, feed, label, rowsA, rowsB, changedReferencing (rows whose
@@ -262,8 +281,13 @@ Params: `feed`, scope parameters. Excel workbook as review evidence: numeric cel
 carries job id, run by, start/finish, app version, template, per side the file, location, size, modified time and
 SHA-256, the sign-off state, by, at, comment and history, review counts and unexplained deltas; a Columns sheet with
 types and unparseable counts; Differences and Only-in sheets with `status, review, review via, comment, ticket,
-reviewed by, reviewed at, rule, root cause / driver, driver id` per row (duplicate-key rows included); Duplicate Keys
-with side A/B and source lines. Audit event `EXPORT` with the caller (`X-User` when security is off).
+reviewed by, reviewed at, rule, root cause / driver, driver id` per row (duplicate-key rows included; aggregate rows
+explained by their linked rows say *Explained by linked …* with driver id `LINKED:<feed>`); a **Causes** sheet
+(`scope, linked dataset, driver id, kind, cause, rows, measure, measure delta, share of change %, review, unexplained
+rows, rows with issues`): for a feed with linked detail rows the drivers of the whole feed (or exported scope) and of
+each changed row (up to 500), otherwise the feed's rows grouped by driver; a **Schema Changes** sheet (and a *Schema
+changes* block on the Summary sheet) when columns are missing from / new in the test run, with their review; Duplicate
+Keys with side A/B and source lines (not tracked when rows sharing a key are consolidated, or for Excel inputs). Audit event `EXPORT` with the caller (`X-User` when security is off).
 
 ---
 
@@ -288,16 +312,22 @@ Annotation statuses: `EXPECTED`, `EXPLAINED`, `DEFECT`, `OPEN`. A row with an is
 **WARNING** annotations (`feed`, `key` of the referenced row, `driver` = `warningId` e.g. `STALE:trades__collateral`)
 review a stale-data warning only; they do not change the row's own status.
 
+**SCHEMA** annotations (`feed`, `key` = the column name) review a schema change: a compared column missing from (or new
+in) the test run. Its effective status is the SCHEMA annotation, else the FEED annotation. EXPECTED / EXPLAINED accept
+the change (it no longer counts as unexplained); saved as a template rule, later runs where the same column is missing
+again are accepted, and a different change (e.g. the column is back but another is new) is not covered. The column
+must be a schema change of the feed (404 otherwise).
+
 `unexplained` = rows with issues whose effective status is not EXPECTED or EXPLAINED.
 
-Effective (the `annotation` field of rows and drivers): `status, via` (`ROW`/`DRIVER`/`CAUSE`/`CHILDREN`/`FEED`/`WARNING`), `id,
+Effective (the `annotation` field of rows and drivers): `status, via` (`ROW`/`DRIVER`/`CAUSE`/`CHILDREN`/`FEED`/`WARNING`/`SCHEMA`), `id,
 comment, ticket, author, at`, `ruleId` (if created by a template rule).
 
 ### POST /api/jobs/{id}/annotations
 Role ANALYST. Job must be DONE and not approved (409 when approved). Body:
 
 ```json
-{"type": "ROW|CAUSE|DRIVER|FEED|WARNING", "feed": "trades", "key": "<rawKey>", "driver": "<driverId>",
+{"type": "ROW|CAUSE|DRIVER|FEED|WARNING|SCHEMA", "feed": "trades", "key": "<rawKey>", "driver": "<driverId>",
  "keys": ["<rawKey>", "..."], "status": "EXPECTED", "comment": "why", "ticket": "JIRA-123",
  "saveAsRule": false, "template": "<name>", "band": {"abs": 100, "pct": 2}, "expires": "2027-03-31"}
 ```
@@ -475,7 +505,7 @@ afterwards, and template rules apply). Local file paths are read directly. Write
 `DIR/<feed>.xlsx` per feed.
 
 Exit codes: `0` = `MATCH`, `ALL_DIFFERENCES_EXPLAINED` (EXPECTED / EXPLAINED, e.g. by template rules) or
-`WITHIN_THRESHOLDS`; `1` = `FAIL_UNEXPLAINED`, `FAIL_THRESHOLD` or `FAIL_DATA_QUALITY`; `2` = `ERROR` (bad
+`WITHIN_THRESHOLDS`; `1` = `FAIL_SCHEMA`, `FAIL_UNEXPLAINED`, `FAIL_THRESHOLD` or `FAIL_DATA_QUALITY`; `2` = `ERROR` (bad
 arguments, missing file, failed run).
 
 Thresholds file (all optional):
@@ -488,10 +518,18 @@ Thresholds file (all optional):
 `maxUnexplainedRows` is a number or a map by feed id (`*` = default; default 0).
 `allowDataQuality`: `NONE` (default: duplicate keys, malformed rows or unparseable values fail the run),
 `WARNINGS` (allow WARNINGS verdicts), `ERRORS` / `ALL` (allow everything); a string or a map by feed id (`*` = default).
+This checks the rows only (`dataQuality.rowVerdict`); schema changes are judged by:
+`allowSchemaChange` (default `false`): a compared column missing from the test run that is not reviewed EXPECTED /
+EXPLAINED fails the run with `FAIL_SCHEMA`; `true` lets it pass (verdict at best `WITHIN_THRESHOLDS`, with a reason).
+`allowNewColumns` (default `true`): new test-run columns are a warning (a reason line, verdict `WITHIN_THRESHOLDS`,
+never `MATCH`); `false` fails the run with `FAIL_SCHEMA` unless they are reviewed. Both: a boolean or a map by feed id.
+Schema issues are not counted against `maxUnexplainedRows` / `maxRowsWithIssues`.
 
 `summary.json`: `startedAt, finishedAt, user, appVersion, jobId, name, template, templateVersion, status, runBy,
-rowsWithIssues, unexplained, thresholds, feeds[{id, name, onDemand, partial?, status, summary, review}], reasons[],
-failures[], verdict, exitCode, error?`. Verdicts: `MATCH` (no differences), `ALL_DIFFERENCES_EXPLAINED`,
-`WITHIN_THRESHOLDS` (unexplained differences within the thresholds; a reason line says so) → exit 0;
-`FAIL_UNEXPLAINED`, `FAIL_THRESHOLD`, `FAIL_DATA_QUALITY` → exit 1 (`failures[]` lists every failed check; the verdict
-is the first); `ERROR` → exit 2.
+rowsWithIssues, unexplained, thresholds, schemaChanges[{feed, column, change, severity, counted, explained,
+annotation}], feeds[{id, name, onDemand, partial?, status, summary, review}], reasons[], failures[], verdict, exitCode,
+error?`. Verdicts: `MATCH` (no differences and no schema change), `ALL_DIFFERENCES_EXPLAINED`, `WITHIN_THRESHOLDS`
+(unexplained differences within the thresholds, an allowed schema change or a new-column warning; a reason line says
+so) → exit 0; `FAIL_SCHEMA` (a compared column missing from the test run, or a new column with
+`allowNewColumns: false`, not reviewed), `FAIL_DATA_QUALITY`, `FAIL_UNEXPLAINED`, `FAIL_THRESHOLD` → exit 1
+(`failures[]` lists every failed check; the verdict is the first, in this order); `ERROR` → exit 2.

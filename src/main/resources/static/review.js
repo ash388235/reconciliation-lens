@@ -13,7 +13,7 @@ const ANN_STATUSES = [
   ['OPEN', 'Open', 'Being investigated. Comment optional.']];
 const ANN_TXT = Object.fromEntries(ANN_STATUSES.map(([k, l]) => [k, l]));
 const VIA_TXT = {ROW: 'on this row', DRIVER: 'on its cause', CAUSE: 'on its root cause', FEED: 'on the whole dataset',
-  CHILDREN: 'via its explained child rows', WARNING: 'on this warning'};
+  CHILDREN: 'via its explained child rows', WARNING: 'on this warning', SCHEMA: 'on this schema change'};
 
 function invalidateJob(id) { delete JOBS[id]; delete SIGNOFF[id]; }
 
@@ -53,6 +53,10 @@ function bindAnnButtons(el, job, onDone) {
     e.stopPropagation();
     annotateDialog(job, {type: 'WARNING', feed: b.dataset.annFeed, key: b.dataset.annKey, driver: b.dataset.annWarning, label: 'stale-data warning on ' + b.dataset.annLabel}, onDone);
   });
+  $$('[data-ann-schema]', el).forEach(b => b.onclick = e => {
+    e.stopPropagation();
+    annotateDialog(job, {type: 'SCHEMA', feed: b.dataset.annFeed, key: b.dataset.annSchema, label: 'schema change: ' + b.dataset.annLabel}, onDone);
+  });
   $$('[data-ann-cause]', el).forEach(b => b.onclick = e => {
     e.stopPropagation();
     annotateDialog(job, {type: 'CAUSE', feed: b.dataset.annCause, key: b.dataset.annKey, label: 'root cause ' + b.dataset.annLabel}, onDone);
@@ -64,6 +68,7 @@ const TYPE_HELP = {
   DRIVER: 'Applies to every row this cause explains (now and, as a rule, in future runs of the template).',
   CAUSE: 'Applies to every row whose root causes are all reviewed, wherever the change travelled.',
   FEED: 'Fallback for every row of this dataset that has no more specific review.',
+  SCHEMA: 'Applies to this column missing from (or new in) the test run. Expected / Explained accept the schema change; as a rule, later runs with the same change are accepted too.',
   WARNING: 'Dismisses (Expected / Explained) or confirms (Defect / Open) this stale-data warning only. It does not change the review of the row\'s own difference.'};
 
 /**
@@ -86,7 +91,7 @@ function annotateDialog(job, target, onDone) {
     ${ruleOk ? `<label class="small" style="display:block;margin-top:8px"><input type="checkbox" id="ann-rule"> Also save as a rule on template <b>${esc(job.template)}</b>
       <span class="muted">(future runs get this review only for the same difference)</span></label>
       <div id="ann-rule-opts" class="hide rule-opts">
-        <p class="small muted">The rule stores the reviewed A and B values of ${target.keys ? 'these ' + plural(n, 'row') : target.type === 'ROW' || target.type === 'WARNING' ? 'this row' : 'every row it covers now'}.
+        <p class="small muted">The rule stores the reviewed A and B values of ${target.keys ? 'these ' + plural(n, 'row') : target.type === 'ROW' || target.type === 'WARNING' ? 'this row' : target.type === 'SCHEMA' ? 'this schema change' : 'every row it covers now'}.
           A future run gets the status only where the difference is the same; otherwise the row is marked Open with “rule matched but the difference changed”.</p>
         <fieldset class="row" style="margin:4px 0"><legend class="small">Allowed drift of the difference</legend>
           <label class="small"><input type="radio" name="band" value="exact" checked> exactly the reviewed values</label>
@@ -162,7 +167,7 @@ async function signoffPanel(el, job) {
   el.innerHTML = `
     <div class="row center" style="margin-bottom:6px">${signoffBadge(so, true)}
       ${cur ? `<span class="small">by <b>${esc(cur.author)}</b>, ${esc(fmtTime(cur.at))}${cur.comment ? ` — “${esc(cur.comment)}”` : ''}</span>` : '<span class="small muted">Nobody has signed this off yet.</span>'}</div>
-    <p class="small">${rv.unexplained ? `<b class="warnc">${plural(rv.unexplained, 'row')} with differences still unexplained</b> of ${fmtInt(rv.rowsWithIssues)}.` : rv.rowsWithIssues ? `<b class="better">Every difference is reviewed as expected or explained.</b>` : '<b class="better">No differences.</b>'}
+    <p class="small">${rv.unexplained ? `<b class="warnc">${+rv.schemaUnexplained ? plural(rv.unexplained, 'issue') : plural(rv.unexplained, 'row') + ' with differences'} still unexplained</b> of ${fmtInt(rv.rowsWithIssues)}${+rv.defects ? `, <b class="worse">${plural(+rv.defects, 'reviewed as Defect', 'reviewed as Defect')}</b>` : ''}${+rv.schemaUnexplained ? `, incl. ${plural(+rv.schemaUnexplained, 'schema change')}` : ''}.` : rv.rowsWithIssues ? `<b class="better">Every difference is reviewed as expected or explained.</b>` : '<b class="better">No differences.</b>'}
       Run by <b>${esc(so.runBy || job.runBy || 'unknown')}</b>.${so.fourEyes ? ' Four-eyes: the person who ran it cannot sign it off.' : ''}</p>
     ${so.locked ? '<div class="infobox small">🔒 Approved and locked: reviews cannot be added or changed. An approver can reject it to reopen the review.</div>' : ''}
     ${reason ? `<div class="small muted" id="so-reason">${esc(reason)}</div>` : ''}
@@ -180,7 +185,9 @@ async function signoffPanel(el, job) {
     if (decision === 'REJECTED' && !comment) { $('#so-err', el).textContent = 'Give a reason to reject.'; $('#so-c', el).focus(); return; }
     if (decision === 'APPROVED' && rv.unexplained) {
       const ud = signoffUnexplainedText(job);
-      const ok = await appConfirm(`${plural(rv.unexplained, 'row')} with differences ${rv.unexplained === 1 ? 'is' : 'are'} still unexplained${ud ? ' (' + ud + ')' : ''}. Approve and lock anyway?`,
+      const dft = +rv.defects || 0, sch = +rv.schemaUnexplained || 0;
+      const ok = await appConfirm(`${sch ? plural(rv.unexplained, 'issue') : plural(rv.unexplained, 'row with differences', 'rows with differences')} ${rv.unexplained === 1 ? 'is' : 'are'} still unexplained${ud ? ' (' + ud + ')' : ''}`
+        + `${dft ? `, of which ${dft} ${dft === 1 ? 'is' : 'are'} reviewed as DEFECT` : ''}${sch ? `${dft ? ' and' : ', of which'} ${plural(sch, 'is a schema change', 'are schema changes')}` : ''}. Approve and lock anyway?`,
         {title: 'Approve with unexplained differences', okText: 'Approve and lock',
           html: '<p class="small muted">Your comment is recorded with the sign-off. Locking stops further reviews until an approver rejects it.</p>'});
       if (!ok) return;

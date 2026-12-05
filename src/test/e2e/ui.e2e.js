@@ -492,6 +492,48 @@ async function run() {
     const mv = sum.columns.find(c => c.column === 'market_value');
     assert(+mv.totalDiff === 1825, 'market value change with decimal comma: ' + mv.totalDiff);
   });
+
+  await scenario('17 schema change: a column missing from the test run is a banner, a tile and a reviewable issue', async open => {
+    const fs = require('fs');
+    const src = path.join(__dirname, '../../main/resources/demo/trades_baseline.txt');
+    const lines = fs.readFileSync(src, 'utf8').split(/\r?\n/).filter(Boolean);
+    const rwa = lines[0].split('|').indexOf('rwa');
+    const norwa = lines.map(l => l.split('|').filter((_, i) => i !== rwa).join('|')).join('\n') + '\n';
+    const up = async (name, text) => {
+      const fd = new FormData();
+      fd.append('file', new Blob([text]), name);
+      const r = await fetch(BASE + '/api/uploads', {method: 'POST', body: fd});
+      assert(r.ok, 'upload ' + name + ': ' + r.status);
+      return (await r.json()).uploadId;
+    };
+    const a = await up('trades_baseline.txt', fs.readFileSync(src, 'utf8')), b = await up('trades_norwa.txt', norwa);
+    const started = await api(BASE, '/jobs', {method: 'POST', body: {name: 'E2E schema change', feeds: [{id: 'trades', baseline: a, testrun: b,
+      config: {name: 'basel_trades', delimiter: '|', keyColumns: ['trade_id'], ignoreColumns: ['load_ts'], columns: {rwa: {type: 'NUMERIC'}, ead: {type: 'NUMERIC'}}}}], links: []}});
+    const j = await waitJob(BASE, started.id);
+    assert(j.status === 'DONE', 'job done: ' + j.status);
+    const page = await open();
+    await page.go(`#/job/${j.id}`);
+    await page.waitForSelector('.schema-banner');
+    const banner = await text(page, '.schema-banner');
+    assert(/missing from the test run/.test(banner) && /rwa/.test(banner), 'banner names the column: ' + banner);
+    const tile = await text(page, '.kpi-missing');
+    assert(/RWA/.test(tile) && /missing in test run/.test(tile), 'headline tile says missing: ' + tile);
+    const rb = await text(page, '.reviewbar');
+    assert(!/No differences to review/.test(rb) && /1 schema change/.test(rb), 'review bar counts the schema change: ' + rb);
+    assert(/ERRORS/.test(await text(page, '.warnbox[role=alert]:not(.schema-banner)')), 'data quality ERRORS');
+    await page.shot('17-schema-banner');
+    // accept the intended schema change
+    await page.click('.schema-banner [data-ann-schema="rwa"]');
+    await page.check('#annf input[value=EXPECTED]');
+    await page.fill('#ann-c', 'rwa moved to the capital feed in R26.12');
+    await page.click('#annf button[type=submit]');
+    await page.waitForSelector('.schema-banner .ann-EXPECTED');
+    const rv = await api(BASE, `/jobs/${j.id}/review`);
+    assert(rv.unexplained === 0 && rv.schemaIssues === 1, 'schema change reviewed: ' + JSON.stringify(rv).slice(0, 200));
+    // dataset page shows the banner too
+    await page.go(`#/job/${j.id}/feed/trades`);
+    await page.waitForSelector('.schema-banner .ann-EXPECTED');
+  });
 }
 
 module.exports = {run};
