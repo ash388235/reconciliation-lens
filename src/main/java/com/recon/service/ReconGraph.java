@@ -337,7 +337,7 @@ public final class ReconGraph {
         if (tA != null) {
             Map<String, Object> totals = new LinkedHashMap<>();
             for (int i = 0; i < yr.compareColumns.size(); i++) {
-                if (!yr.numeric[i]) continue;
+                if (!yr.hasTotal(i)) continue;
                 BigDecimal a = tA[i] == null ? BigDecimal.ZERO : tA[i], b = tB[i] == null ? BigDecimal.ZERO : tB[i];
                 totals.put(yr.compareColumns.get(i), Map.of("a", CellComparer.plain(a), "b", CellComparer.plain(b), "delta", CellComparer.plain(b.subtract(a))));
             }

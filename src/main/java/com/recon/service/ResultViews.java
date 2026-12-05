@@ -60,6 +60,7 @@ public final class ResultViews {
             onlyA = r.onlyInA; onlyB = r.onlyInB; cells = r.cellDiffs;
             m.put("duplicateKeysA", r.duplicateKeysA);
             m.put("duplicateKeysB", r.duplicateKeysB);
+            m.put("dataQuality", r.dataQualitySummary());
             m.put("partitions", r.partitions);
             m.put("threads", r.threads);
             m.put("elapsedMs", r.elapsedMs);
@@ -92,7 +93,7 @@ public final class ResultViews {
                     if (e.kind() == Kind.DIFF) withDiffs++;
                     if (e.kind() == Kind.ONLY_A) onlyA++;
                     if (e.kind() == Kind.ONLY_B) onlyB++;
-                    for (int i = 0; i < n; i++) if (r.numeric[i]) {
+                    for (int i = 0; i < n; i++) if (r.hasTotal(i)) {
                         tA[i] = add(tA[i], CellComparer.parse(ix.value(e, r.compareColumns.get(i), true)));
                         tB[i] = add(tB[i], CellComparer.parse(ix.value(e, r.compareColumns.get(i), false)));
                     }
@@ -122,7 +123,13 @@ public final class ResultViews {
             c.put("numeric", r.numeric[i]);
             c.put("mismatches", mism[i]);
             c.put("matchPct", matched == 0 ? 100.0 : Math.round(10000.0 * (matched - mism[i]) / matched) / 100.0);
-            if (r.numeric[i]) {
+            if (i < r.columnTypes.size()) c.put("type", r.columnTypes.get(i));
+            c.put("rollup", r.hasTotal(i) ? "SUM" : "NONE");
+            if (i < r.parseErrorsA.length && r.parseErrorsA[i] + r.parseErrorsB[i] > 0) {
+                c.put("parseErrorsA", r.parseErrorsA[i]);
+                c.put("parseErrorsB", r.parseErrorsB[i]);
+            }
+            if (r.hasTotal(i)) {
                 BigDecimal a = tA[i] == null ? BigDecimal.ZERO : tA[i], b = tB[i] == null ? BigDecimal.ZERO : tB[i];
                 c.put("totalA", CellComparer.plain(a));
                 c.put("totalB", CellComparer.plain(b));
