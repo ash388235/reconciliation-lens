@@ -17,9 +17,50 @@ Key facts behind the numbers:
   default 32 MB) and one partition per thread is held in memory. 2 GB of heap was enough for 10M rows.
   Memory grows with the **number of differences kept** for review (up to `recon.engine.max-detail-rows`,
   1M per category by default, roughly 1–2 GB of heap when full).
-- **Time is CPU-bound** and roughly linear in rows × columns: about 100k rows/s per vCPU for an 18-column feed.
+- **Time is CPU-bound** and roughly linear in input bytes: about 20–25 MB/s of input (both sides) per vCPU
+  (10M × 18-column rows on 4 vCPU ≈ 45k rows/s per vCPU per side; 1M × 1000-column rows ≈ 1.1k rows/s per vCPU).
 - **Disk:** scratch partitions ≈ 1× input size during the run; saved results + source-row index ≈ 0.25–0.5× input
   (set `recon.source-index=none` to skip the index if you don't need full-row lookups).
+
+## Wide feeds (100-column portfolio, 1000-column trades)
+
+Measured on 4 vCPU, synthetic data: 1% of rows changed in one column, 0.5% removed and 0.5% added; ~75% numeric,
+25% text, 10% dates; numeric tolerance 0.01. Generator: `tools/WideGen.java`.
+
+| Test | Input per side | Heap (`-Xmx`) | Result |
+|---|---|---|---|
+| Portfolio, 1M rows × 100 columns | 0.97 GB | 12 GB | **48 s** end to end (engine 34 s), 19.6k differing rows, all kept |
+| Portfolio, same | 0.97 GB | 2 GB | completes; fewer equal rows kept for side-by-side view |
+| Trades, 1M rows × 1000 columns | **9.7 GB** | 12 GB (16 GB task) | **5.2 min** end to end (engine 3.7 min); peak scratch disk +24 GB; all 20.2k differing rows kept |
+| Trades, same | 9.7 GB | 5 GB (8 GB task) | **5.2 min**; completes; 9.3k of 20.2k differing rows kept in memory (counts/totals exact) |
+
+What width changes:
+- **Memory per kept row** grows with columns: a kept 1000-column row costs ~100 KB of heap (both sides), 50–100×
+  an 18-column row. The engine now sizes how many detail rows it keeps from the heap
+  (`recon.engine.detail-memory-fraction`, default 25% of heap per feed) instead of a fixed row count, so a wide
+  feed can't run the task out of memory. Counts, totals, per-column statistics and the verdict are always exact;
+  rows beyond the cap still show in counts and can be looked up from the source. The UI says when this happened.
+- **Partition memory does not grow with width**: partitions are sized in bytes (32 MB), so peak heap for the diff
+  itself is the same as for narrow feeds.
+- **Loaded-job cache** is now memory-aware (`recon.job-cache-memory-fraction`, default 50% of heap): wide jobs are
+  unloaded sooner and reload from the store when opened.
+- **Disk** is the real limit: scratch ≈ 1.25 × (A + B) during the run, plus the source-row index (gzip'd
+  partitions, ≈ 0.3–0.5 × input) in the result store unless `recon.source-index=none`.
+
+### Sizing on the standard 4 vCPU / 16 GB task (`-XX:MaxRAMPercentage=75` → 12 GB heap)
+
+| Feed | Input per side | Fits on 4 vCPU / 16 GB? | Time (4 vCPU) | Scratch disk | Detail rows kept in memory |
+|---|---|---|---|---|---|
+| Portfolio 10k × 100 cols | ~10 MB | yes | seconds | < 1 GB | all |
+| Portfolio 1M × 100 cols | ~1 GB | yes (**measured**) | ~50 s | ~3 GB | ~220k |
+| Trades 1M × 1000 cols | ~9.7 GB | yes (**measured**) | ~5 min | ~25 GB | ~22k |
+| Trades 10M × 1000 cols | ~97 GB | yes for memory (est.) | ~45–55 min (est.) | ~250 GB → **needs an attached EBS volume** (Fargate ephemeral max is 200 GB) | ~22k |
+| Same on 4 vCPU / 32 GB | ~97 GB | yes (est.) | same time (CPU-bound) | ~250 GB | ~45k |
+
+So 32 GB does **not** make a wide job faster; it only keeps more differing rows in memory for the side-by-side grid
+and lets more jobs stay loaded. Time scales with vCPU (and with a helper pod, later). Use 32 GB when a wide feed is
+expected to have more than ~20k differing rows that people want to scroll through, or when several large jobs run
+on one task at once (each running job takes up to 25% of heap for its kept rows).
 
 ## Recommended ECS task / pod sizes (per reconciliation job)
 
