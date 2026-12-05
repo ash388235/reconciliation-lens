@@ -183,7 +183,7 @@ public class ApiController {
     public record ViewParams(String feed, String tab, String link, String dir, List<String> group,
                              String link2, String dir2, List<String> group2, List<String> keys,
                              String grouping, String filter, String column, String search, String sort,
-                             Integer page, Integer size, String key, String measure) {
+                             Integer page, Integer size, String key, String measure, String review) {
         String tabOr() { return tab == null || tab.isBlank() ? "compare" : tab; }
         String filterOr() { return filter == null || filter.isBlank() ? "diffs" : filter; }
         int pageOr() { return page == null ? 0 : page; }
@@ -221,6 +221,11 @@ public class ApiController {
         ResultViews.Scope sc = scope(job, f, p);
         Map<String, Object> m = new LinkedHashMap<>(ResultViews.summary(job.index(f), sc));
         m.put("review", review.counts(job, f, sc));
+        if (sc.all() && job.isOnDemand(f)) {
+            // only the keys drilled into so far were diffed: never report MATCH for the whole feed
+            m.put("status", job.feedStatus(f));
+            m.put("partial", true);
+        }
         return withOnDemand(job, f, m);
     }
 
@@ -233,7 +238,7 @@ public class ApiController {
                                        @RequestParam(required = false) List<String> group2,
                                        @RequestParam(required = false) List<String> keys) {
         return summaryOf(jobs.done(id), new ViewParams(feed, null, link, dir, group, link2, dir2, group2, keys,
-                null, null, null, null, null, null, null, null, null));
+                null, null, null, null, null, null, null, null, null, null));
     }
 
     /** Same as GET /summary with the parameters in a JSON body (for long key lists). */
@@ -264,9 +269,10 @@ public class ApiController {
                                     @RequestParam(required = false) String search,
                                     @RequestParam(required = false) String sort,
                                     @RequestParam(defaultValue = "0") int page,
-                                    @RequestParam(defaultValue = "50") int size) {
+                                    @RequestParam(defaultValue = "50") int size,
+                                    @RequestParam(required = false) String review) {
         return rowsOf(jobs.done(id), new ViewParams(feed, tab, link, dir, group, link2, dir2, group2, keys, grouping,
-                filter, column, search, sort, page, size, null, null));
+                filter, column, search, sort, page, size, null, null, review));
     }
 
     /** Same as GET /rows with the parameters in a JSON body (for long key lists, e.g. a driver's scope.keys). */
@@ -282,7 +288,16 @@ public class ApiController {
         var q = new ResultViews.Query(p.filterOr(), p.column(), p.search(), p.sort(), p.pageOr(), p.sizeOr());
         if ("dups".equals(tab)) {
             Map<String, Object> m = new LinkedHashMap<>();
-            m.put("rows", r.duplicates);
+            List<Map<String, Object>> dl = new ArrayList<>();
+            for (DiffResult.DuplicateKey d : r.duplicates) {
+                Map<String, Object> x = new LinkedHashMap<>();
+                x.put("side", DiffResult.side(d.side()));
+                x.put("key", d.key());
+                x.put("count", d.count());
+                x.put("lines", d.lines());
+                dl.add(x);
+            }
+            m.put("rows", dl);
             m.put("total", r.duplicates.size());
             m.put("truncated", r.duplicatesTruncated);
             ResultViews.layout(r, m);
@@ -296,7 +311,25 @@ public class ApiController {
         }
         ResultViews.Scope sc = scope(job, f, p);
         ReconGraph graph = new ReconGraph(job);
-        return withOnDemand(job, f, ResultViews.page(job.index(f), sc, tab, q, e -> graph.rowLinks(f, e), review.rowAnnotations(job, f)));
+        java.util.function.Predicate<ResultIndex.Entry> keep = null;
+        String rv = blank(p.review());
+        if (rv != null) {
+            // effective review status filter: unexplained (not EXPECTED / EXPLAINED), a status, or UNREVIEWED
+            String want = rv.toUpperCase(Locale.ROOT);
+            if (!List.of("UNEXPLAINED", "EXPECTED", "EXPLAINED", "DEFECT", "OPEN", "UNREVIEWED").contains(want))
+                throw new IllegalArgumentException("review must be unexplained, EXPECTED, EXPLAINED, DEFECT, OPEN or UNREVIEWED");
+            ReconGraph rg = new ReconGraph(job, review.snapshot(job.id));
+            keep = e -> {
+                if (!e.hasIssue()) return false;
+                var ef = rg.effective(f, e);
+                return switch (want) {
+                    case "UNEXPLAINED" -> ef == null || !ef.explained();
+                    case "UNREVIEWED" -> ef == null;
+                    default -> ef != null && want.equals(ef.status());
+                };
+            };
+        }
+        return withOnDemand(job, f, ResultViews.page(job.index(f), sc, tab, q, e -> graph.rowLinks(f, e), review.rowAnnotations(job, f), keep));
     }
 
     /**
@@ -335,7 +368,7 @@ public class ApiController {
                                        @RequestParam(required = false) List<String> group,
                                        @RequestParam(required = false) String measure) {
         return explainOf(jobs.done(id), new ViewParams(feed, null, link, dir, group, null, null, null, keys,
-                null, null, null, null, null, null, null, blank(key), blank(measure)));
+                null, null, null, null, null, null, null, blank(key), blank(measure), null));
     }
 
     @PostMapping("/jobs/{id}/explain")
@@ -373,7 +406,7 @@ public class ApiController {
                                                         @RequestParam(required = false) List<String> keys) {
         ReconJob job = jobs.done(id);
         String f = feedOrFirst(job, feed);
-        ViewParams p = new ViewParams(f, null, link, dir, group, link2, dir2, group2, keys, null, null, null, null, null, null, null, null, null);
+        ViewParams p = new ViewParams(f, null, link, dir, group, link2, dir2, group2, keys, null, null, null, null, null, null, null, null, null, null);
         ResultViews.Scope sc = scope(job, f, p);
         String label = sc.groups() == null ? null
                 : sc.groups().size() > 5 ? sc.groups().size() + " rows"

@@ -52,7 +52,11 @@ public class JobJson {
             }
             if (full && j.status == ReconJob.Status.DONE && j.result(f.id) != null) {
                 Map<String, Object> sm = ResultViews.summary(j.index(f.id), ResultViews.Scope.ALL);
-                if (od != null) sm.putAll(od);
+                if (od != null) {
+                    sm.putAll(od);
+                    sm.put("status", j.feedStatus(f.id));
+                    sm.put("partial", true);
+                }
                 Object fr = rv == null ? null : ((Map<?, ?>) rv.get("feeds")).get(f.id);
                 if (fr != null) sm.put("review", fr);
                 fm.put("summary", sm);

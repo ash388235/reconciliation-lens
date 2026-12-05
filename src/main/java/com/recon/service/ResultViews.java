@@ -60,6 +60,7 @@ public final class ResultViews {
             onlyA = r.onlyInA; onlyB = r.onlyInB; cells = r.cellDiffs;
             m.put("duplicateKeysA", r.duplicateKeysA);
             m.put("duplicateKeysB", r.duplicateKeysB);
+            m.put("matchedDuplicateKeys", r.matchedDuplicateKeys);
             m.put("dataQuality", r.dataQualitySummary());
             m.put("partitions", r.partitions);
             m.put("threads", r.threads);
@@ -186,7 +187,8 @@ public final class ResultViews {
         Map<String, Object> row = new LinkedHashMap<>();
         row.put("key", e.keyValues());
         row.put("rawKey", e.key());
-        row.put("status", e.kind() == Kind.EQUAL ? "MATCH" : e.kind() == Kind.DIFF ? "DIFF" : e.kind() == Kind.ONLY_A ? "ONLY_A" : "ONLY_B");
+        row.put("status", e.kind() == Kind.EQUAL ? (e.duplicate() ? "DUPLICATE" : "MATCH") : e.kind() == Kind.DIFF ? "DIFF" : e.kind() == Kind.ONLY_A ? "ONLY_A" : "ONLY_B");
+        if (e.duplicate()) row.put("duplicate", true);
         if (e.s() != null) {
             row.put("row", e.s().row());
             row.put("side", e.kind() == Kind.ONLY_A ? "A" : "B");
@@ -219,6 +221,14 @@ public final class ResultViews {
     public static Map<String, Object> page(ResultIndex ix, Scope sc, String tab, Query q,
                                            Function<Entry, List<Map<String, Object>>> links,
                                            Function<Entry, Map<String, Object>> annotation) {
+        return page(ix, sc, tab, q, links, annotation, null);
+    }
+
+    /** As above; {@code keep} (optional) is an extra row filter, e.g. by effective review status. */
+    public static Map<String, Object> page(ResultIndex ix, Scope sc, String tab, Query q,
+                                           Function<Entry, List<Map<String, Object>>> links,
+                                           Function<Entry, Map<String, Object>> annotation,
+                                           java.util.function.Predicate<Entry> keep) {
         DiffResult r = ix.result();
         List<Entry> src = rows(ix, sc);
         List<Entry> sel = new ArrayList<>();
@@ -229,7 +239,7 @@ public final class ResultViews {
             boolean ok = switch (tab) {
                 case "onlyA" -> e.kind() == Kind.ONLY_A;
                 case "onlyB" -> e.kind() == Kind.ONLY_B;
-                case "issues" -> e.kind() != Kind.EQUAL;
+                case "issues" -> e.hasIssue();
                 default -> switch (f) {
                     case "all" -> e.d() != null;
                     case "equal" -> e.kind() == Kind.EQUAL;
@@ -239,6 +249,7 @@ public final class ResultViews {
             if (!ok) continue;
             if (col >= 0 && (e.d() == null || Arrays.stream(e.d().mismatch()).noneMatch(i -> i == col))) continue;
             if (t != null && !matches(e, t)) continue;
+            if (keep != null && !keep.test(e)) continue;
             sel.add(e);
         }
         if (q.sort() != null && !q.sort().isBlank()) {

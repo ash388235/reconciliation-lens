@@ -118,7 +118,39 @@ public class DiffResult {
         m.put("parseErrorsByColumn", perCol);
         m.put("encodingA", encodingA);
         m.put("encodingB", encodingB);
+        // samples with line numbers (side A = baseline, B = test run)
+        List<Map<String, Object>> pe = new ArrayList<>();
+        for (ParseError x : parseErrorSamples) {
+            if (pe.size() >= 200) break;
+            Map<String, Object> e = new LinkedHashMap<>();
+            e.put("side", side(x.side()));
+            e.put("column", x.column());
+            e.put("key", x.key());
+            e.put("line", x.line());
+            e.put("value", x.value());
+            pe.add(e);
+        }
+        m.put("parseErrorSamples", pe);
+        m.put("parseErrorSamplesTruncated", parseErrorSamplesTruncated || parseErrorSamples.size() > pe.size());
+        List<Map<String, Object>> br = new ArrayList<>();
+        for (BadRow x : badRows) {
+            if (br.size() >= 200) break;
+            Map<String, Object> e = new LinkedHashMap<>();
+            e.put("side", side(x.side()));
+            e.put("line", x.line());
+            e.put("fields", x.fields());
+            e.put("expected", x.expected());
+            br.add(e);
+        }
+        m.put("badRows", br);
+        m.put("badRowsTruncated", badRowsTruncated || badRows.size() > br.size());
         return m;
+    }
+
+    /** "A" for the baseline side, "B" for the test run (engine records use baseline / testrun). */
+    public static String side(String s) {
+        if (s == null) return null;
+        return s.equalsIgnoreCase("baseline") || s.equalsIgnoreCase("a") ? "A" : s.equalsIgnoreCase("testrun") || s.equalsIgnoreCase("b") ? "B" : s;
     }
 
     /** True when column i has totals (numeric, rollup SUM). */

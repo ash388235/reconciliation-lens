@@ -211,12 +211,17 @@ public class CliRunner {
         return uploads.register(real, real.getFileName().toString(), "file:" + real).id();
     }
 
+    /** Verdicts written to summary.json (exit code 0 for the first three, 1 for FAIL_*, 2 for ERROR). */
+    public static final String MATCH = "MATCH", EXPLAINED = "ALL_DIFFERENCES_EXPLAINED", WITHIN = "WITHIN_THRESHOLDS",
+            FAIL_UNEXPLAINED = "FAIL_UNEXPLAINED", FAIL_THRESHOLD = "FAIL_THRESHOLD", FAIL_DATA_QUALITY = "FAIL_DATA_QUALITY";
+
     /** Verdict, reasons and per-feed numbers; returns the exit code. */
     @SuppressWarnings("unchecked")
     int evaluate(ReconJob job, Options o, Map<String, Object> report) throws Exception {
         Map<String, Object> th = o.thresholds == null ? Map.of() : json.readValue(Path.of(o.thresholds).toFile(), Map.class);
         Map<String, Object> rv = review.jobReview(job);
         List<String> reasons = new ArrayList<>();
+        Set<String> failures = new LinkedHashSet<>();
         List<Map<String, Object>> feeds = new ArrayList<>();
         for (ReconSetup.Feed f : job.setup.feeds) {
             if (job.result(f.id) == null) continue;
@@ -227,24 +232,46 @@ public class CliRunner {
             fm.put("name", f.config.name);
             fm.put("onDemand", f.onDemand);
             fm.put("status", job.feedStatus(f.id));
+            if (f.onDemand) fm.put("partial", true);
             fm.put("summary", sum);
             fm.put("review", fr);
             feeds.add(fm);
+            // data quality: errors / warnings fail the run unless the thresholds allow them
+            String dq = job.result(f.id).dataQuality();
+            String allowDq = text(th.get("allowDataQuality"), f.id);
+            int allowed = allowDq == null ? 0 : switch (allowDq.toUpperCase(Locale.ROOT)) {
+                case "WARNINGS" -> 1;
+                case "ERRORS", "ALL" -> 2;
+                default -> 0;
+            };
+            int level = "ERRORS".equals(dq) ? 2 : "WARNINGS".equals(dq) ? 1 : 0;
+            if (level > allowed) {
+                reasons.add(f.id + ": data quality " + dq + " (" + dqDetail((Map<String, Object>) sum.get("dataQuality"))
+                        + "); allow with thresholds {\"allowDataQuality\": \"" + dq + "\"}");
+                failures.add(FAIL_DATA_QUALITY);
+            }
             long unexplained = ((Number) fr.get("unexplained")).longValue();
             long issues = ((Number) fr.get("rowsWithIssues")).longValue();
             Long maxUn = limit(th.get("maxUnexplainedRows"), f.id);
             long allowedUn = maxUn == null ? 0 : maxUn;
-            if (unexplained > allowedUn)
+            if (unexplained > allowedUn) {
                 reasons.add(f.id + ": " + unexplained + " row(s) with unexplained differences (allowed " + allowedUn + ")");
+                failures.add(FAIL_UNEXPLAINED);
+            }
             Long maxIssues = limit(th.get("maxRowsWithIssues"), f.id);
-            if (maxIssues != null && issues > maxIssues)
+            if (maxIssues != null && issues > maxIssues) {
                 reasons.add(f.id + ": " + issues + " row(s) with differences (allowed " + maxIssues + ")");
+                failures.add(FAIL_THRESHOLD);
+            }
             for (Map<String, Object> c : (List<Map<String, Object>>) sum.get("columns")) {
                 String col = (String) c.get("column");
                 BigDecimal maxTotal = decimal(th.get("maxAbsTotalDelta"), f.id + "." + col);
                 if (maxTotal != null && c.get("totalDiff") != null) {
                     BigDecimal d = new BigDecimal((String) c.get("totalDiff")).abs();
-                    if (d.compareTo(maxTotal) > 0) reasons.add(f.id + "." + col + ": |total change| " + d.toPlainString() + " exceeds " + maxTotal.toPlainString());
+                    if (d.compareTo(maxTotal) > 0) {
+                        reasons.add(f.id + "." + col + ": |total change| " + d.toPlainString() + " exceeds " + maxTotal.toPlainString());
+                        failures.add(FAIL_THRESHOLD);
+                    }
                 }
                 BigDecimal maxRow = decimal(th.get("maxAbsRowDelta"), f.id + "." + col);
                 if (maxRow != null) {
@@ -256,24 +283,59 @@ public class CliRunner {
                         BigDecimal d = ix.delta(e, col);
                         if (d != null && d.abs().compareTo(worst) > 0) { worst = d.abs(); at = ResultViews.display(e.key()); }
                     }
-                    if (worst.compareTo(maxRow) > 0) reasons.add(f.id + "." + col + ": row " + at + " changed by " + worst.toPlainString() + " (allowed " + maxRow.toPlainString() + ")");
+                    if (worst.compareTo(maxRow) > 0) {
+                        reasons.add(f.id + "." + col + ": row " + at + " changed by " + worst.toPlainString() + " (allowed " + maxRow.toPlainString() + ")");
+                        failures.add(FAIL_THRESHOLD);
+                    }
                 }
             }
         }
+        long totalUn = ((Number) rv.get("unexplained")).longValue();
+        long totalIssues = ((Number) rv.get("rowsWithIssues")).longValue();
         report.put("name", job.setup.name);
         report.put("template", job.setup.template);
         report.put("templateVersion", job.setup.templateVersion);
         report.put("status", job.status.name());
         report.put("runBy", job.runBy);
-        report.put("rowsWithIssues", rv.get("rowsWithIssues"));
-        report.put("unexplained", rv.get("unexplained"));
+        report.put("rowsWithIssues", totalIssues);
+        report.put("unexplained", totalUn);
         report.put("thresholds", th);
         report.put("feeds", feeds);
         report.put("reasons", reasons);
-        report.put("verdict", reasons.isEmpty()
-                ? (((Number) rv.get("rowsWithIssues")).longValue() == 0 ? "MATCH" : "ALL_DIFFERENCES_EXPLAINED")
-                : "UNEXPLAINED_DIFFERENCES");
-        return reasons.isEmpty() ? PASS : FAIL;
+        report.put("failures", new ArrayList<>(failures));
+        String verdict = !failures.isEmpty() ? failures.iterator().next()       // data quality, then unexplained, then thresholds
+                : totalIssues == 0 ? MATCH : totalUn == 0 ? EXPLAINED : WITHIN;
+        if (verdict.equals(WITHIN))
+            reasons.add(totalUn + " row(s) still unexplained, within the thresholds (" + th.get("maxUnexplainedRows") + ")");
+        report.put("verdict", verdict);
+        return failures.isEmpty() ? PASS : FAIL;
+    }
+
+    private static String dqDetail(Map<String, Object> dq) {
+        if (dq == null) return "";
+        List<String> p = new ArrayList<>();
+        long dk = n(dq.get("duplicateKeysA")) + n(dq.get("duplicateKeysB"));
+        if (dk > 0 && !Boolean.TRUE.equals(dq.get("duplicateKeysExpected"))) p.add(dk + " duplicate key(s)");
+        long br = n(dq.get("badRowsA")) + n(dq.get("badRowsB"));
+        if (br > 0) p.add(br + " malformed row(s)");
+        long pe = n(dq.get("parseErrorsA")) + n(dq.get("parseErrorsB"));
+        if (pe > 0) p.add(pe + " unparseable value(s)");
+        long bk = n(dq.get("blankKeysA")) + n(dq.get("blankKeysB"));
+        if (bk > 0) p.add(bk + " blank key(s)");
+        return String.join(", ", p);
+    }
+
+    private static long n(Object o) { return o instanceof Number x ? x.longValue() : 0; }
+
+    /** A string, or a map by feed id with "*" as default. */
+    @SuppressWarnings("unchecked")
+    private static String text(Object spec, String feed) {
+        if (spec == null) return null;
+        if (spec instanceof Map<?, ?> m) {
+            Object v = ((Map<String, Object>) m).containsKey(feed) ? m.get(feed) : m.get("*");
+            return v == null ? null : v.toString();
+        }
+        return spec.toString();
     }
 
     /** A number, or a map by feed id with "*" as default. */

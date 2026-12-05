@@ -148,7 +148,8 @@ public class ReconJob {
         DiffResult r = results.get(feedId);
         FeedState fs = feeds.get(feedId);
         if (fs != null && fs.onDemand && fs.coverage.stream().allMatch(c -> c.values.isEmpty())) return "ON_DEMAND";
-        if (r != null) return r.status();
+        // an on-demand feed is only partly diffed: differences found so far are real, but it is never a MATCH
+        if (r != null) return fs != null && fs.onDemand && "MATCH".equals(r.status()) ? "ON_DEMAND" : r.status();
         return fs == null ? null : fs.status;
     }
 
