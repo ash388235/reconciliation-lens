@@ -4,20 +4,22 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Reconcile: baseline vs test run</title>
+<link rel="icon" href="data:,">
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
-<header class="top">
-  <div class="brand">Reconcile <span>baseline vs test run</span></div>
-  <nav>
+<a class="skip" href="#app">Skip to content</a>
+<header class="top" role="banner">
+  <a class="brand" href="#/history" aria-label="Reconcile home">Reconcile <span>baseline vs test run</span></a>
+  <nav aria-label="Main">
+    <a href="#/history" id="nav-history">Reconciliations</a>
     <a href="#/new" id="nav-new">New reconciliation</a>
-    <a href="#/history" id="nav-history">History</a>
     <a href="#/feeds" id="nav-feeds">Saved feeds</a>
-    <button class="btn ghost" id="btn-demo" title="Load sample Basel portfolio and trade feeds">Run demo</button>
+    <button class="btn ghost on-dark" id="btn-demo" type="button" title="Load sample Basel portfolio, trade, collateral and security feeds">Run demo</button>
   </nav>
 </header>
-<main id="app"></main>
-<div id="toast"></div>
+<main id="app" tabindex="-1"></main>
+<div id="toast" role="status" aria-live="polite"></div>
 <script src="app.js"></script>
 </body>
 </html>
