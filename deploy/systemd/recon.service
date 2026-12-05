@@ -1,0 +1,16 @@
+# Copy to /etc/systemd/system/recon.service, adjust paths/user, then:
+#   systemctl daemon-reload && systemctl enable --now recon
+[Unit]
+Description=Reconcile - baseline vs test run diff service
+After=network-online.target
+
+[Service]
+User=recon
+Environment=RECON_HOME=/opt/recon
+Environment=JAVA_OPTS=-Xmx48g -XX:+ExitOnOutOfMemoryError
+ExecStart=/opt/recon/bin/recon.sh --recon.work-dir=/var/lib/recon --recon.result-store=/shared/nas/recon-results
+Restart=on-failure
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

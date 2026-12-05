@@ -1,0 +1,6 @@
+target/*
+!target/reconcile-app-*.jar
+recon-data
+python-prototype
+.git
+*.log

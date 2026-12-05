@@ -1,0 +1,14 @@
+# Runtime-only image from a jar you already built (mvn -DskipTests package). Useful behind corporate proxies:
+#   docker build -f Dockerfile.prebuilt -t reconcile-app .
+FROM eclipse-temurin:21-jre
+RUN useradd --system --uid 10001 --home /data recon && mkdir -p /data && chown recon /data
+COPY target/reconcile-app-*.jar /opt/recon/app.jar
+USER recon
+WORKDIR /data
+ENV RECON_WORK_DIR=/data \
+    JAVA_OPTS="-XX:MaxRAMPercentage=75 -XX:+ExitOnOutOfMemoryError"
+EXPOSE 8080
+VOLUME ["/data"]
+HEALTHCHECK --interval=30s --timeout=5s --start-period=40s \
+  CMD wget -qO- http://localhost:8080/actuator/health/liveness >/dev/null 2>&1 || exit 1
+ENTRYPOINT ["sh", "-c", "exec java $JAVA_OPTS -jar /opt/recon/app.jar --recon.work-dir=$RECON_WORK_DIR \"$@\"", "--"]

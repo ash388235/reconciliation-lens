@@ -1,0 +1,37 @@
+# Minimal Kubernetes deployment. Results go to S3 so pods stay stateless and can be scaled / replaced.
+# kubectl apply -f deploy/k8s/recon.yaml   (build and push the image first, set image below)
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: recon}
+spec:
+  replicas: 2
+  selector: {matchLabels: {app: recon}}
+  template:
+    metadata: {labels: {app: recon}}
+    spec:
+      containers:
+        - name: recon
+          image: your-registry/reconcile-app:0.1.0
+          ports: [{containerPort: 8080}]
+          env:
+            - {name: RECON_RESULT_STORE, value: "s3://your-bucket/recon/results"}
+            - {name: RECON_S3_REGION, value: "eu-west-1"}
+            - {name: RECON_SECURITY_MODE, value: "oidc"}
+            - {name: RECON_SECURITY_OIDC_ISSUER_URI, value: "https://your-idp/realms/bank"}
+            - {name: JAVA_OPTS, value: "-XX:MaxRAMPercentage=75 -XX:+ExitOnOutOfMemoryError"}
+          resources:
+            requests: {cpu: "2", memory: 8Gi}
+            limits: {memory: 16Gi}
+          readinessProbe: {httpGet: {path: /actuator/health/readiness, port: 8080}, initialDelaySeconds: 20}
+          livenessProbe: {httpGet: {path: /actuator/health/liveness, port: 8080}, initialDelaySeconds: 40}
+          volumeMounts: [{name: work, mountPath: /data}]
+      volumes:
+        - name: work
+          emptyDir: {sizeLimit: 200Gi}   # scratch for partitions; results live in S3
+---
+apiVersion: v1
+kind: Service
+metadata: {name: recon}
+spec:
+  selector: {app: recon}
+  ports: [{port: 80, targetPort: 8080}]

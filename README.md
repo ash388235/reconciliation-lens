@@ -6,12 +6,30 @@ and shows what changed. Built for risk / Basel regression checks: compare portfo
 
 ## Run it
 
-```bash
-mvn spring-boot:run                     # or: mvn package && java -jar target/reconcile-app-0.1.0.jar
-```
-Open http://localhost:8080 and click **Run demo** for a sample Basel portfolio + trades reconciliation.
+Pick whichever fits your infrastructure. All of them start the same app on port 8080; open
+http://localhost:8080 and click **Run demo** for a sample Basel reconciliation
+(portfolio → trades → collateral → securities, with planted changes to find and explain).
 
-Needs Java 21+ and Maven 3.9+. Give it heap for big feeds, e.g. `java -Xmx48g -jar target/reconcile-app-0.1.0.jar`.
+**Docker**
+```bash
+docker compose up --build                  # data kept in a volume; ./input is readable as a server folder
+docker compose --profile s3 up --build     # also starts MinIO (S3) for trying the S3 result store
+```
+
+**Plain Java on a Unix server** (Java 21+, Maven 3.9+ to build)
+```bash
+mvn -DskipTests package
+bin/recon.sh                                # or: java -Xmx48g -jar target/reconcile-app-0.1.0.jar
+```
+A systemd unit is in `deploy/systemd/recon.service`.
+
+**Kubernetes / any cloud**: `deploy/k8s/recon.yaml` (stateless pods, results in S3, OIDC login, health probes).
+
+**Headless / CI**: `bin/recon.sh --cli --setup=my-recon.json --out=out/` exits 0 (no unexplained differences),
+1 (unexplained differences) or 2 (error). See "CLI / CI gating" below.
+
+Settings can be given in `config/application.properties`, as `--recon.x=y` arguments, or as environment
+variables (`RECON_RESULT_STORE`, `RECON_SECURITY_MODE`, ...). See "Settings" below.
 
 ## What it does
 
@@ -184,3 +202,7 @@ the API answers 401 / 403 as JSON. Actuator: `/actuator/health` (disk, result st
   sharing the store; uploads stay on disk in `recon-data/uploads` (put it on a NAS for several servers).
 - Excel inputs are read fully (Excel itself caps at ~1M rows); use CSV/text for the big feeds.
 - Security is off by default (see above); with `oidc` the bundled UI needs an auth proxy that supplies Bearer tokens.
+
+## Licence and contributing
+Licensed under the Apache License 2.0 (see `LICENSE`). Contributions welcome: see `CONTRIBUTING.md` and `SECURITY.md`.
+All dependencies are open source (Spring Boot, Apache POI, Apache Commons CSV, AWS SDK for Java v2; all Apache-2.0).
