@@ -35,6 +35,35 @@ public interface ResultStore {
     /** Remove a job and all its files. */
     void deleteJob(String jobId) throws IOException;
 
+    /**
+     * Names of the files of a job (or of a reserved area such as {@code _audit}) that start with {@code prefix}
+     * (e.g. "review/"), sorted. Empty if none.
+     */
+    List<String> list(String jobId, String prefix) throws IOException;
+
+    /**
+     * Appends bytes to a file, creating it if needed. The local store appends in place; object stores rewrite the
+     * object (callers keep one file per node so two servers never append to the same object).
+     */
+    default void append(String jobId, String name, byte[] bytes) throws IOException {
+        byte[] old;
+        try (InputStream in = open(jobId, name)) {
+            old = in.readAllBytes();
+        } catch (java.nio.file.NoSuchFileException e) {
+            old = new byte[0];
+        }
+        try (OutputStream o = create(jobId, name)) {
+            o.write(old);
+            o.write(bytes);
+        }
+    }
+
+    /** Delete one file (no error if absent). */
+    void delete(String jobId, String name) throws IOException;
+
+    /** Reserved ids (areas that are not jobs, e.g. _audit, _templates) start with an underscore. */
+    static boolean isReserved(String id) { return id != null && id.startsWith("_"); }
+
     static void check(String jobId, String name) {
         if (jobId == null || !SAFE_ID.matcher(jobId).matches()) throw new IllegalArgumentException("Bad job id: " + jobId);
         if (name != null && (!SAFE_NAME.matcher(name).matches() || name.contains("..")))

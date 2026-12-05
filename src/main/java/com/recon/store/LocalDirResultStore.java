@@ -82,6 +82,36 @@ public class LocalDirResultStore implements ResultStore {
     }
 
     @Override
+    public List<String> list(String jobId, String prefix) throws IOException {
+        ResultStore.check(jobId, null);
+        Path dir = root.resolve(jobId);
+        List<String> out = new ArrayList<>();
+        if (!Files.isDirectory(dir)) return out;
+        try (Stream<Path> s = Files.walk(dir)) {
+            for (Path p : s.filter(Files::isRegularFile).toList()) {
+                String n = dir.relativize(p).toString().replace(File.separatorChar, '/');
+                if (n.startsWith(".") || n.contains("/.")) continue;          // temp files of writes in progress
+                if (prefix == null || n.startsWith(prefix)) out.add(n);
+            }
+        }
+        out.sort(null);
+        return out;
+    }
+
+    /** True append (O_APPEND); one writer per file per node, so lines from one append never interleave. */
+    @Override
+    public synchronized void append(String jobId, String name, byte[] bytes) throws IOException {
+        Path target = file(jobId, name);
+        Files.createDirectories(target.getParent());
+        Files.write(target, bytes, StandardOpenOption.CREATE, StandardOpenOption.APPEND, StandardOpenOption.WRITE);
+    }
+
+    @Override
+    public void delete(String jobId, String name) throws IOException {
+        Files.deleteIfExists(file(jobId, name));
+    }
+
+    @Override
     public void deleteJob(String jobId) throws IOException {
         ResultStore.check(jobId, null);
         Path dir = root.resolve(jobId);

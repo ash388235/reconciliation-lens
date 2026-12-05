@@ -55,6 +55,9 @@ public class JobRepository {
         /** Last time the node running the job wrote progress; used to detect jobs orphaned by a dead node. */
         public String heartbeat;
         public String node;
+        public String runBy;
+        public String appVersion;
+        public String started;
         public ReconSetup setup;
         public List<String> log;
         public Map<String, ReconJob.FeedState> feeds;
@@ -65,17 +68,23 @@ public class JobRepository {
     static String partitionName(String feedId, String side, int p) { return "src/" + feedId + "/" + side + "-" + p + ".bin.gz"; }
 
     // ------------------------------------------------------------------ write
-    public void saveMeta(ReconJob job, String node) throws IOException {
+    public void saveMeta(ReconJob job, String node) throws IOException { saveMeta(job, node, job.status); }
+
+    /** Writes job.json with the given status (used to persist the final status before it is visible in memory). */
+    public void saveMeta(ReconJob job, String node, ReconJob.Status status) throws IOException {
         JobMeta m = new JobMeta();
         m.id = job.id;
         m.name = job.setup.name;
-        m.status = job.status.name();
+        m.status = status.name();
         m.message = job.message;
         m.error = job.error;
         m.created = job.created.toString();
         m.finished = job.finished == null ? null : job.finished.toString();
         m.heartbeat = Instant.now().toString();
         m.node = node;
+        m.runBy = job.runBy;
+        m.appVersion = job.appVersion;
+        m.started = job.started == null ? null : job.started.toString();
         m.setup = job.setup;
         m.log = job.logCopy();
         m.feeds = new LinkedHashMap<>();
@@ -85,6 +94,8 @@ public class JobRepository {
         }
         byte[] bytes = json.writeValueAsBytes(m);
         synchronized (locks.computeIfAbsent(job.id, k -> new Object())) {
+            boolean terminal = status == ReconJob.Status.DONE || status == ReconJob.Status.FAILED;
+            if (!terminal && job.finished != null) return;      // a late heartbeat must not overwrite the final state
             try (OutputStream o = store.create(job.id, META)) {
                 o.write(bytes);
             }
@@ -140,6 +151,9 @@ public class JobRepository {
         j.status = m.status == null ? ReconJob.Status.FAILED : ReconJob.Status.valueOf(m.status);
         j.message = m.message;
         j.error = m.error;
+        j.runBy = m.runBy;
+        j.appVersion = m.appVersion;
+        j.started = m.started == null ? null : Instant.parse(m.started);
         if (m.log != null) j.log.addAll(m.log);
         if (m.feeds != null) j.feeds.putAll(m.feeds);
         j.loader = this::loadResult;
@@ -167,7 +181,10 @@ public class JobRepository {
         return new GZIPInputStream(store.open(jobId, partitionName(feedId, side, p)), 1 << 16);
     }
 
-    public List<String> jobIds() throws IOException { return store.jobIds(); }
+    /** Job ids in the store (reserved areas such as _audit and _templates excluded). */
+    public List<String> jobIds() throws IOException {
+        return store.jobIds().stream().filter(id -> !ResultStore.isReserved(id)).toList();
+    }
 
     public void delete(String jobId) throws IOException {
         store.deleteJob(jobId);

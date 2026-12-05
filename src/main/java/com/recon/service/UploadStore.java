@@ -28,14 +28,35 @@ public class UploadStore {
     private final Path dir;
     private final List<Path> inputRoots = new ArrayList<>();
     private final Map<String, Upload> uploads = new ConcurrentHashMap<>();
+    private final Checksums checksums;
 
     public UploadStore(@Value("${recon.work-dir}") String workDir,
                        @Value("${recon.input-root:}") String inputRoot) throws IOException {
         this.dir = Path.of(workDir, "uploads").toAbsolutePath();
         Files.createDirectories(dir);
+        this.checksums = new Checksums(Path.of(workDir, "checksums").toAbsolutePath());
         if (inputRoot != null)
             for (String r : inputRoot.split(","))
-                if (!r.isBlank()) inputRoots.add(Path.of(r.trim()).toAbsolutePath().normalize());
+                if (!r.isBlank()) inputRoots.add(real(Path.of(r.trim())));
+    }
+
+    /** Real path (symlinks resolved) when it exists, else the normalised absolute path. */
+    static Path real(Path p) {
+        try {
+            return p.toRealPath();
+        } catch (IOException e) {
+            return p.toAbsolutePath().normalize();
+        }
+    }
+
+    public Checksums checksums() { return checksums; }
+
+    /** True if a local file is one this server may read: an upload, or a file under recon.input-root (symlinks resolved). */
+    public boolean isAllowedLocal(Path p, Path... extraRoots) {
+        Path r = real(p);
+        if (r.startsWith(real(dir))) return true;
+        for (Path x : extraRoots) if (r.startsWith(real(x))) return true;
+        return inputRoots.stream().anyMatch(r::startsWith);
     }
 
     public Upload save(MultipartFile file) throws IOException {
@@ -49,7 +70,11 @@ public class UploadStore {
         String id = UUID.randomUUID().toString();
         String safe = Path.of(originalName).getFileName().toString().replaceAll("[^A-Za-z0-9._-]", "_");
         Path p = dir.resolve(id + "_" + safe);
-        Files.copy(in, p, StandardCopyOption.REPLACE_EXISTING);
+        java.security.MessageDigest md = Checksums.sha256();
+        try (java.security.DigestInputStream din = new java.security.DigestInputStream(in, md)) {
+            Files.copy(din, p, StandardCopyOption.REPLACE_EXISTING);
+        }
+        checksums.remember(p, Checksums.hex(md));         // hashed while spooling: no second pass for the audit trail
         Upload u = new Upload(id, originalName, p, Files.size(p), "file:" + p);
         uploads.put(id, u);
         return u;
@@ -65,7 +90,17 @@ public class UploadStore {
         String sp = serverPath.startsWith("file:") ? serverPath.substring(5) : serverPath;
         if (sp.startsWith("//")) sp = sp.substring(1);        // file:///x -> //x -> /x
         Path p = Path.of(sp).toAbsolutePath().normalize();
-        boolean under = inputRoots.stream().anyMatch(p::startsWith);
+        boolean under = false;
+        if (inputRoots.stream().anyMatch(p::startsWith) && Files.isRegularFile(p)) {
+            // symlink-safe: the real file (links resolved) must also sit under a real input root
+            try {
+                Path r = p.toRealPath();
+                under = inputRoots.stream().anyMatch(r::startsWith);
+                p = r;
+            } catch (IOException e) {
+                under = false;
+            }
+        }
         if (!under || !Files.isRegularFile(p))
             throw new IllegalArgumentException("File not found under " + inputRoots + ": " + serverPath);
         return p;
@@ -96,6 +131,7 @@ public class UploadStore {
     private Upload findOnDisk(String id) {
         try (DirectoryStream<Path> ds = Files.newDirectoryStream(dir, id + "_*")) {
             for (Path p : ds) {
+                if (!Files.isRegularFile(p)) continue;
                 String name = p.getFileName().toString().substring(id.length() + 1);
                 Upload u = new Upload(id, name, p, Files.size(p), "file:" + p);
                 uploads.put(id, u);

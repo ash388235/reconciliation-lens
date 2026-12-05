@@ -43,7 +43,42 @@ public class JobService {
     private final int retentionDays;
     private final String node;
 
+    /** Hooks around a job's life: beforeDone runs after all feeds are diffed and saved, before status DONE. */
+    public interface JobListener {
+        default void submitted(ReconJob job) {}
+        default void beforeDone(ReconJob job) {}
+        default void finished(ReconJob job) {}
+    }
+
+    private final List<JobListener> listeners = new java.util.concurrent.CopyOnWriteArrayList<>();
+    private boolean checksumsOn = true;
+    private io.micrometer.core.instrument.MeterRegistry meters;
+    private final ExecutorService hashing = Executors.newFixedThreadPool(2, r -> {
+        Thread t = new Thread(r, "recon-sha256");
+        t.setDaemon(true);
+        return t;
+    });
+
+    public void addListener(JobListener l) { listeners.add(l); }
+
+    /** recon.audit.checksums: SHA-256 of every input (computed while uploading / downloading, else alongside the diff). */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    public void setChecksums(@Value("${recon.audit.checksums:true}") boolean on) { this.checksumsOn = on; }
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    public void setMeterRegistry(io.micrometer.core.instrument.MeterRegistry meters) {
+        this.meters = meters;
+        if (meters != null) {
+            io.micrometer.core.instrument.Gauge.builder("recon.jobs.running", running, Map::size)
+                    .description("Reconciliations running on this node").register(meters);
+            io.micrometer.core.instrument.Gauge.builder("recon.jobs.loaded", loaded, m -> { synchronized (m) { return m.size(); } })
+                    .description("Reconciliations with results loaded in memory").register(meters);
+        }
+    }
+
     private final Map<String, ReconJob> running = new ConcurrentHashMap<>();
+    /** Jobs whose final job.json is being written (the heartbeat must not overwrite it with a stale status). */
+    private final Set<String> finalizing = ConcurrentHashMap.newKeySet();
     private final Map<String, ReconJob> known = new ConcurrentHashMap<>();
     /** Jobs with results loaded, least recently used first. */
     private final LinkedHashMap<String, ReconJob> loaded = new LinkedHashMap<>(16, 0.75f, true);
@@ -95,9 +130,14 @@ public class JobService {
     public JobRepository repository() { return repo; }
 
     // ------------------------------------------------------------------ submit / run
-    public ReconJob submit(ReconSetup setup) {
+    public ReconJob submit(ReconSetup setup) { return submit(setup, "anonymous"); }
+
+    /** Start a reconciliation; user is recorded as runBy (audit trail, four-eyes sign-off). */
+    public ReconJob submit(ReconSetup setup, String user) {
         validate(setup);
         ReconJob job = new ReconJob(UUID.randomUUID().toString().substring(0, 8), setup);
+        job.runBy = user == null || user.isBlank() ? "anonymous" : user;
+        job.appVersion = AppVersion.version();
         job.onDemand = this::ensureOnDemand;
         for (ReconSetup.Feed f : setup.feeds) {
             ReconJob.FeedState fs = job.feedState(f.id);
@@ -106,6 +146,10 @@ public class JobService {
         running.put(job.id, job);
         known.put(job.id, job);
         persistQuietly(job);
+        for (JobListener l : listeners) {
+            try { l.submitted(job); } catch (RuntimeException e) { log.warn("Job listener failed", e); }
+        }
+        if (meters != null) meters.counter("recon.jobs.submitted").increment();
         pool.submit(() -> execute(job));
         return job;
     }
@@ -163,7 +207,10 @@ public class JobService {
 
     private void execute(ReconJob job) {
         job.status = ReconJob.Status.RUNNING;
+        job.started = Instant.now();
         ReconSetup s = job.setup;
+        List<Future<?>> hashes = new ArrayList<>();
+        ReconJob.Status outcome = ReconJob.Status.FAILED;
         try {
             int i = 0;
             for (ReconSetup.Feed f : s.feeds) {
@@ -173,6 +220,11 @@ public class JobService {
                 SourceResolver.Source a = sources.resolve(f.baseline), b = sources.resolve(f.testrun);
                 fs.baseline = a.info();
                 fs.testrun = b.info();
+                if (checksumsOn) {
+                    // known already when uploaded / downloaded; otherwise hashed next to the diff (shares the page cache)
+                    hashes.add(fingerprint(fs.baseline, a.path()));
+                    hashes.add(fingerprint(fs.testrun, b.path()));
+                }
                 DiffRequest r = request(f.config, a, b, groupings(s, f));
                 if (f.onDemand) {
                     r.filters = new ArrayList<>();            // nothing requested yet: column layout only
@@ -189,26 +241,62 @@ public class JobService {
                 repo.saveResult(job.id, f.id, res);
                 fs.stored = true;
             }
-            job.status = ReconJob.Status.DONE;
+            for (Future<?> h : hashes) {
+                try { h.get(); } catch (ExecutionException e) { log.warn("Checksum failed", e.getCause()); }
+            }
+            for (JobListener l : listeners) {
+                try { l.beforeDone(job); } catch (RuntimeException e) { log.warn("Job listener failed for {}", job.id, e); job.progress("Warning: " + e.getMessage()); }
+            }
+            outcome = ReconJob.Status.DONE;
             job.progress("Done");
         } catch (Throwable e) {
             log.warn("Reconciliation {} failed", job.id, e);
             job.error = e.getMessage() == null ? e.toString() : e.getMessage();
-            job.status = ReconJob.Status.FAILED;
+            outcome = ReconJob.Status.FAILED;
             job.progress("Failed: " + job.error);
         } finally {
             job.finished = Instant.now();
         }
         try {
-            repo.saveMeta(job, node);
+            // the final job.json is written before the status changes in memory, so anyone who sees DONE here
+            // (or on another server) finds the complete stored job
+            finalizing.add(job.id);
+            repo.saveMeta(job, node, outcome);
             job.loader = repo::loadResult;
+            job.status = outcome;
             running.remove(job.id);
+            finalizing.remove(job.id);
             touch(job);
         } catch (Throwable e) {
+            job.status = outcome;
+            finalizing.remove(job.id);
             // keep it pinned in memory so the result is not lost while this node lives
             log.warn("Could not save reconciliation {} to {}", job.id, repo.store().location(), e);
             job.progress("Warning: results could not be saved to " + repo.store().location() + ": " + e.getMessage());
         }
+        if (meters != null) {
+            meters.counter("recon.jobs.finished", "status", job.status.name()).increment();
+            if (job.started != null)
+                meters.timer("recon.job.duration", "status", job.status.name()).record(Duration.between(job.started, job.finished));
+        }
+        for (JobListener l : listeners) {
+            try { l.finished(job); } catch (RuntimeException e) { log.warn("Job listener failed for {}", job.id, e); }
+        }
+    }
+
+    private Future<?> fingerprint(ReconJob.SourceInfo info, Path p) {
+        String known = uploads.checksums().cached(p);
+        if (known != null) {
+            info.sha256 = known;
+            return CompletableFuture.completedFuture(null);
+        }
+        return hashing.submit(() -> {
+            try {
+                info.sha256 = uploads.checksums().sha256(p);
+            } catch (IOException e) {
+                log.warn("Could not hash {}", p, e);
+            }
+        });
     }
 
     private DiffRequest request(FeedConfig cfg, SourceResolver.Source a, SourceResolver.Source b, Map<String, List<String>> groupings) {
@@ -412,7 +500,7 @@ public class JobService {
 
     /** Running jobs re-write job.json periodically, so other nodes see progress and can detect a dead node. */
     private void heartbeat() {
-        for (ReconJob j : running.values()) if (!terminal(j)) persistQuietly(j);
+        for (ReconJob j : running.values()) if (!terminal(j) && !finalizing.contains(j.id)) persistQuietly(j);
     }
 
     /** recon.result-retention-days: delete stored jobs finished longer ago than that. */
@@ -442,5 +530,6 @@ public class JobService {
     void stop() {
         pool.shutdownNow();
         timer.shutdownNow();
+        hashing.shutdownNow();
     }
 }

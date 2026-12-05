@@ -15,6 +15,16 @@ public class ErrorHandler {
         return ResponseEntity.badRequest().body(Map.of("error", String.valueOf(e.getMessage())));
     }
 
+    @ExceptionHandler(com.recon.security.ForbiddenException.class)
+    public ResponseEntity<Map<String, String>> forbidden(RuntimeException e) {
+        return ResponseEntity.status(HttpStatus.FORBIDDEN).body(Map.of("error", String.valueOf(e.getMessage())));
+    }
+
+    @ExceptionHandler(com.recon.review.ReviewLockedException.class)
+    public ResponseEntity<Map<String, String>> locked(RuntimeException e) {
+        return ResponseEntity.status(HttpStatus.CONFLICT).body(Map.of("error", String.valueOf(e.getMessage())));
+    }
+
     @ExceptionHandler(NoSuchElementException.class)
     public ResponseEntity<Map<String, String>> notFound(NoSuchElementException e) {
         return ResponseEntity.status(HttpStatus.NOT_FOUND).body(Map.of("error", String.valueOf(e.getMessage())));

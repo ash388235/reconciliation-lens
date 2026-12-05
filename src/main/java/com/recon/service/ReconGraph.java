@@ -2,6 +2,8 @@ package com.recon.service;
 
 import com.recon.engine.CellComparer;
 import com.recon.engine.DiffResult;
+import com.recon.review.ReviewEvent;
+import com.recon.review.ReviewSnapshot;
 import com.recon.service.ReconSetup.Link;
 import com.recon.service.ResultIndex.Entry;
 import com.recon.service.ResultIndex.Kind;
@@ -20,10 +22,19 @@ import java.util.*;
 public final class ReconGraph {
     private static final int MAX_DEPTH = 4;
     private static final int MAX_SAMPLES = 25;
+    /** Row keys returned per driver as a ready-made scope for /rows?keys= (or POST /rows). */
+    static final int MAX_SCOPE_KEYS = 1000;
 
     private final ReconJob job;
+    /** Review state (annotations) to show on drivers and rows; null = not requested. */
+    private final ReviewSnapshot review;
 
-    public ReconGraph(ReconJob job) { this.job = job; }
+    public ReconGraph(ReconJob job) { this(job, null); }
+
+    public ReconGraph(ReconJob job, ReviewSnapshot review) {
+        this.job = job;
+        this.review = review;
+    }
 
     private ResultIndex idx(String feed) { return job.index(feed); }
 
@@ -174,6 +185,14 @@ public final class ReconGraph {
     }
 
     public Map<String, Object> explain(String feed, String key, String measure) {
+        return explainRows(feed, key == null ? null : List.of(key), measure);
+    }
+
+    /**
+     * Root-cause attribution. keys null: whole feed. One key: that row (row-level detail: changes, deltas,
+     * rootCauses, usedBy). Several keys (an explicit or grouped scope, e.g. all portfolios of a desk): the union.
+     */
+    public Map<String, Object> explainRows(String feed, List<String> keys, String measure) {
         DiffResult xr = job.result(feed);
         if (xr == null) throw new NoSuchElementException("No feed " + feed);
         ResultIndex xi = idx(feed);
@@ -181,22 +200,37 @@ public final class ReconGraph {
         out.put("feed", feed);
         out.put("feedName", feedName(feed));
         Entry row = null;
-        if (key != null) {
+        List<Entry> xRows = null;
+        if (keys != null && keys.size() == 1) {
+            String key = keys.get(0);
             row = xi.byKey(key);
             if (row == null && job.ensure(feed, xr.keyColumns, List.of(key))) {
                 xi = idx(feed);
                 row = xi.byKey(key);
             }
             if (row == null) throw new NoSuchElementException(feedName(feed) + " " + ResultViews.display(key) + " not found among stored rows");
+            xRows = List.of(row);
             out.put("key", row.keyValues());
+            out.put("rawKey", row.key());
             out.put("status", row.kind().name());
             out.put("changes", xi.changes(row));
             out.put("deltas", numericDeltas(xi, row));
+            if (review != null) {
+                ReviewSnapshot.Effective ef = effective(feed, row);
+                out.put("annotation", ef == null ? null : ef.json());
+            }
             prefetch(feed, List.of(row), new HashSet<>(Set.of(feed)), 0);
             out.put("rootCauses", rootCauses(feed, row, new HashSet<>(Set.of(feed)), 0).stream().map(this::chainJson).toList());
+        } else if (keys != null) {
+            job.ensure(feed, xr.keyColumns, keys);
+            xi = idx(feed);
+            xRows = new ArrayList<>();
+            for (String k : new LinkedHashSet<>(keys)) { Entry e = xi.byKey(k); if (e != null) xRows.add(e); }
+            out.put("keys", xRows.stream().map(Entry::key).toList());
+            out.put("scopeRows", xRows.size());
         }
         List<Map<String, Object>> links = new ArrayList<>();
-        for (Link l : job.setup.linksFrom(feed)) links.add(explainLink(l, row, key, measure, xi));
+        for (Link l : job.setup.linksFrom(feed)) links.add(explainLink(l, xRows, measure, xi));
         out.put("links", links);
         if (row != null) out.put("usedBy", usedBy(feed, row));
         Map<String, Object> od = job.onDemandInfo(feed);
@@ -208,7 +242,7 @@ public final class ReconGraph {
      * Before walking reference chains from {@code rows}, diff the on-demand reference feeds they lead to, one batch
      * per hop (instead of one diff per row): e.g. all collateral ids of the changed trades, then all their securities.
      */
-    void prefetch(String feed, Collection<Entry> rows, Set<String> visited, int depth) {
+    public void prefetch(String feed, Collection<Entry> rows, Set<String> visited, int depth) {
         if (depth >= MAX_DEPTH || rows.isEmpty()) return;
         for (Link l : job.setup.linksFrom(feed)) {
             if (visited.contains(l.to) || !isLookup(l)) continue;
@@ -232,11 +266,11 @@ public final class ReconGraph {
         return m;
     }
 
-    private Map<String, Object> explainLink(Link l, Entry xRow, String xKey, String measure, ResultIndex xi) {
+    private Map<String, Object> explainLink(Link l, List<Entry> xRows, String measure, ResultIndex xi) {
         if (job.isOnDemand(l.to)) {
-            // pull the linked rows: of this X row, or (whole feed) of every X row with a difference
+            // pull the linked rows: of these X rows, or (whole feed) of every X row with a difference
             Set<String> want = new LinkedHashSet<>();
-            if (xRow != null) want.addAll(fromValues(l, xRow));
+            if (xRows != null) for (Entry e : xRows) want.addAll(fromValues(l, e));
             else for (Entry e : xi.all()) if (e.hasIssue()) want.addAll(fromValues(l, e));
             job.ensure(l.to, l.toColumns, want);
         }
@@ -247,9 +281,14 @@ public final class ReconGraph {
         m.put("feed", l.to);
         m.put("feedName", feedName(l.to));
         m.put("label", l.label);
+        m.put("keyColumns", yr.keyColumns);
 
-        // which rows of Y are in scope, and the group value(s) that define "in this X row"
-        Set<String> scope = xRow == null ? null : fromValues(l, xRow);
+        // which rows of Y are in scope, and the group value(s) that define "in these X rows"
+        Set<String> scope = null;
+        if (xRows != null) {
+            scope = new LinkedHashSet<>();
+            for (Entry e : xRows) scope.addAll(fromValues(l, e));
+        }
         int toGi = yr.keyColumns.equals(l.toColumns) ? -1 : yr.groupingIndex(ReconSetup.toGrouping(l));
         List<Entry> rows;
         if (scope == null) {
@@ -264,8 +303,10 @@ public final class ReconGraph {
         List<String> numericY = yr.compareColumns.stream().filter(yi::isNumeric).toList();
         String primary = measure != null && numericY.contains(measure) ? measure : null;
         List<String> preferred = List.of("rwa", "capital_requirement", "ead", "pse", "exposure", "amount", "value", "mtm");
-        if (primary == null && xRow != null) {
-            List<String> changed = xi.changedColumns(xRow).stream().filter(numericY::contains).toList();
+        if (primary == null && xRows != null) {
+            Set<String> changedX = new LinkedHashSet<>();
+            for (Entry e : xRows) changedX.addAll(xi.changedColumns(e));
+            List<String> changed = changedX.stream().filter(numericY::contains).toList();
             for (String c : preferred) if (changed.contains(c)) { primary = c; break; }
             if (primary == null && !changed.isEmpty()) primary = changed.get(0);
         }
@@ -305,47 +346,64 @@ public final class ReconGraph {
 
         // bucket every row with an issue by its cause
         Map<String, Bucket> buckets = new LinkedHashMap<>();
+        BigDecimal reviewed = BigDecimal.ZERO;
         for (Entry e : rows) {
             String cause;
             String label;
             String kind;
+            String from = null, to = null;
+            List<String> roots = null;
             List<List<Step>> chains = List.of();
-            if (e.kind() == Kind.ONLY_A) { kind = "REMOVED"; cause = "removed"; label = "Not in test run (removed)"; }
-            else if (e.kind() == Kind.ONLY_B) { kind = "ADDED"; cause = "added"; label = "New in test run (added)"; }
+            if (e.kind() == Kind.ONLY_A) { kind = "REMOVED"; cause = "REMOVED"; label = "Not in test run (removed)"; }
+            else if (e.kind() == Kind.ONLY_B) { kind = "ADDED"; cause = "ADDED"; label = "New in test run (added)"; }
             else {
                 chains = rootCauses(l.to, e, new HashSet<>(Set.of(l.from, l.to)), 0);
-                String moved = toGi >= 0 && scope != null ? movedLabel(e, toGi, scope) : null;
-                if (moved != null) { kind = "MOVED"; cause = "moved:" + moved; label = moved; }
-                else if (!chains.isEmpty()) {
+                String[] mv = toGi >= 0 ? moved(e, toGi, scope) : null;
+                if (mv != null) {
+                    kind = "MOVED";
+                    from = mv[0]; to = mv[1];
+                    cause = movedId(from, to);
+                    label = mv[2];
+                } else if (!chains.isEmpty()) {
                     kind = "REFERENCE_CHANGE";
-                    // group chains by root cause; list every intermediate row the cause travelled through
+                    // bucket by root cause only (deepest changed reference rows); own changed columns are counted apart
+                    roots = rootIds(chains);
+                    cause = "REF:" + String.join("+", roots);
                     Map<String, List<List<Step>>> byRoot = new TreeMap<>();
                     for (List<Step> ch : chains) byRoot.computeIfAbsent(ch.get(ch.size() - 1).id(), k -> new ArrayList<>()).add(ch);
                     List<String> labels = new ArrayList<>();
                     for (List<List<Step>> chs : byRoot.values()) labels.add(rootLabel(chs));
-                    List<String> own = yi.changedColumns(e);
-                    cause = String.join("|", byRoot.keySet()) + "#" + String.join(",", own);
-                    label = String.join(" + ", labels) + (own.isEmpty() ? "" : " → " + feedName(l.to) + " changed: " + String.join(", ", own));
+                    label = String.join(" + ", labels);
                 } else {
                     kind = "OWN_CHANGE";
                     List<String> cc = yi.changedColumns(e);
-                    cause = "own:" + String.join(",", cc);
+                    cause = "OWN:" + String.join(",", cc);
                     label = feedName(l.to) + " values changed: " + String.join(", ", cc);
                 }
             }
             Bucket b = buckets.computeIfAbsent(cause, k -> new Bucket());
+            b.id = cause;
             b.kind = kind;
-            b.label = label;
-            if (kind.equals("REFERENCE_CHANGE")) b.own = yi.changedColumns(e);
+            b.from = from;
+            b.to = to;
+            if (roots != null) b.roots = roots;
+            if (b.label == null || !kind.equals("REFERENCE_CHANGE")) b.label = label;
+            for (String c : yi.changedColumns(e)) b.own.merge(c, 1, Integer::sum);
             if (!chains.isEmpty()) {
                 if (b.chains == null) b.chains = new ArrayList<>();
                 for (List<Step> ch : chains) if (b.chains.size() < MAX_SAMPLES && b.chains.stream().noneMatch(x -> sameChain(x, ch))) b.chains.add(ch);
             }
             b.count++;
             if (b.samples.size() < MAX_SAMPLES) b.samples.add(e.keyValues());
+            if (b.keys.size() < MAX_SCOPE_KEYS) b.keys.add(e.key());
+            ReviewSnapshot.Effective ef = review == null ? null : effective(l.to, e);
+            if (review != null) b.review.add(ef);
             for (String c : numericY) {
                 BigDecimal d = contribution(yi, e, c, toGi, scope);
-                if (d != null) b.deltas.merge(c, d, BigDecimal::add);
+                if (d != null) {
+                    b.deltas.merge(c, d, BigDecimal::add);
+                    if (c.equals(primary) && ef != null && ef.explained()) reviewed = reviewed.add(d);
+                }
             }
         }
         final String pm = primary;
@@ -356,14 +414,33 @@ public final class ReconGraph {
                 .forEach(b -> {
                     Map<String, Object> d = new LinkedHashMap<>();
                     d.put("kind", b.kind);
-                    d.put("label", b.chains != null && "REFERENCE_CHANGE".equals(b.kind) ? bucketLabel(b, feedName(l.to)) : b.label);
+                    d.put("driverId", b.id);
+                    d.put("label", b.chains != null && "REFERENCE_CHANGE".equals(b.kind) ? bucketLabel(b) : b.label);
                     d.put("count", b.count);
                     Map<String, String> deltas = new LinkedHashMap<>();
                     b.deltas.forEach((k, v) -> deltas.put(k, CellComparer.plain(v)));
                     d.put("deltas", deltas);
                     d.put("measureDelta", pm == null ? null : CellComparer.plain(b.deltas.getOrDefault(pm, BigDecimal.ZERO)));
+                    List<Map<String, Object>> own = new ArrayList<>();
+                    b.own.entrySet().stream().sorted(Map.Entry.<String, Integer>comparingByValue().reversed())
+                            .forEach(x -> own.add(Map.of("column", x.getKey(), "count", x.getValue())));
+                    d.put("ownColumns", own);
+                    if (b.from != null) { d.put("from", b.from); d.put("to", b.to); }
+                    if (b.roots != null) d.put("rootCauses", b.roots.stream().map(this::rootRef).toList());
                     d.put("samples", b.samples);
+                    Map<String, Object> sc = new LinkedHashMap<>();
+                    sc.put("feed", l.to);
+                    sc.put("keys", b.keys);
+                    sc.put("total", b.count);
+                    sc.put("truncated", b.count > b.keys.size());
+                    d.put("scope", sc);
                     if (b.chains != null) d.put("chains", b.chains.stream().map(this::chainJson).toList());
+                    if (review != null) {
+                        ReviewEvent da = review.driver(l.to, b.id);
+                        ReviewSnapshot.Effective ann = da != null ? new ReviewSnapshot.Effective(da.status, "DRIVER", da) : review.causes(b.roots);
+                        d.put("annotation", ann == null ? null : ann.json());
+                        d.put("review", b.review.json());
+                    }
                     drivers.add(d);
                 });
         m.put("drivers", drivers);
@@ -371,18 +448,30 @@ public final class ReconGraph {
         Map<String, Object> od = job.onDemandInfo(l.to);
         if (od != null) m.putAll(od);
 
-        // reconciliation of the measure between levels: X delta vs sum of Y deltas
-        if (xRow != null && pm != null && xi.isNumeric(pm)) {
-            BigDecimal xd = xi.delta(xRow, pm);
+        // reconciliation of the measure between levels: X delta (row, rows in scope, or whole-feed total) vs sum of Y deltas
+        if (pm != null && xi.isNumeric(pm)) {
+            BigDecimal xd;
+            if (xRows == null) {
+                int ci = xi.result().compareColumns.indexOf(pm);
+                BigDecimal a = xi.result().totalsA[ci], b = xi.result().totalsB[ci];
+                xd = (b == null ? BigDecimal.ZERO : b).subtract(a == null ? BigDecimal.ZERO : a);
+            } else {
+                xd = BigDecimal.ZERO;
+                for (Entry e : xRows) { BigDecimal d = xi.delta(e, pm); if (d != null) xd = xd.add(d); }
+            }
             BigDecimal yd = BigDecimal.ZERO;
             for (Bucket b : buckets.values()) yd = yd.add(b.deltas.getOrDefault(pm, BigDecimal.ZERO));
             Map<String, Object> rec = new LinkedHashMap<>();
             rec.put("column", pm);
             rec.put("parentDelta", CellComparer.plain(xd));
             rec.put("explainedDelta", CellComparer.plain(yd));
-            BigDecimal un = (xd == null ? BigDecimal.ZERO : xd).subtract(yd);
-            rec.put("unexplained", CellComparer.plain(un));
-            rec.put("explainedPct", xd == null || xd.signum() == 0 ? null : ResultViews.pctOf(yd, xd));
+            rec.put("unexplained", CellComparer.plain(xd.subtract(yd)));
+            rec.put("explainedPct", xd.signum() == 0 ? null : ResultViews.pctOf(yd, xd));
+            if (review != null) {
+                rec.put("reviewedDelta", CellComparer.plain(reviewed));
+                rec.put("unreviewedDelta", CellComparer.plain(xd.subtract(reviewed)));
+                rec.put("reviewedPct", xd.signum() == 0 ? null : ResultViews.pctOf(reviewed, xd));
+            }
             m.put("reconciliation", rec);
         }
         return m;
@@ -397,13 +486,72 @@ public final class ReconGraph {
         }
     }
 
-    private String movedLabel(Entry e, int gi, Set<String> scope) {
+    /**
+     * Rows whose link group differs between baseline and test run (e.g. a trade moved P002 -> P004).
+     * With a scope: only moves across the scope boundary count. Returns {from, to, label} or null.
+     */
+    private String[] moved(Entry e, int gi, Set<String> scope) {
         String a = e.groupA(gi), b = e.groupB(gi);
         if (a == null || b == null || a.equals(b)) return null;
+        String fa = ResultViews.display(a), fb = ResultViews.display(b);
+        if (scope == null) return new String[]{fa, fb, "Moved " + fa + " → " + fb};
         boolean inA = scope.contains(a), inB = scope.contains(b);
-        if (inA && !inB) return "Moved out to " + ResultViews.display(b);
-        if (inB && !inA) return "Moved in from " + ResultViews.display(a);
+        if (inA && !inB) return new String[]{fa, fb, "Moved out to " + fb};
+        if (inB && !inA) return new String[]{fa, fb, "Moved in from " + fa};
         return null;
+    }
+
+    static String movedId(String from, String to) { return "MOVED:" + from + ">" + to; }
+
+    private static List<String> rootIds(List<List<Step>> chains) {
+        TreeSet<String> ids = new TreeSet<>();
+        for (List<Step> ch : chains) {
+            Step r = ch.get(ch.size() - 1);
+            ids.add(ReviewSnapshot.causeId(r.feed(), r.key()));
+        }
+        return new ArrayList<>(ids);
+    }
+
+    private Map<String, Object> rootRef(String causeId) {
+        int i = causeId.indexOf('/');
+        String feed = causeId.substring(0, i), key = causeId.substring(i + 1);
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("id", causeId);
+        m.put("feed", feed);
+        m.put("feedName", feedName(feed));
+        m.put("key", key);
+        m.put("rawKey", key.replace('|', DiffResult.SEP));
+        return m;
+    }
+
+    /**
+     * Driver of one row as /explain would bucket it at whole-feed level (independent of any scope): ADDED, REMOVED,
+     * MOVED:from>to, REF:root+root or OWN:col,col, with its root-cause ids (the row itself unless REF).
+     */
+    public ReviewSnapshot.DriverInfo driverInfo(String feed, Entry e) {
+        String self = ReviewSnapshot.causeId(feed, e.key());
+        if (e.kind() == Kind.ONLY_A) return new ReviewSnapshot.DriverInfo("REMOVED", List.of(self));
+        if (e.kind() == Kind.ONLY_B) return new ReviewSnapshot.DriverInfo("ADDED", List.of(self));
+        if (e.kind() == Kind.EQUAL) return new ReviewSnapshot.DriverInfo(null, List.of());
+        DiffResult r = job.result(feed);
+        for (Link l : job.setup.linksTo(feed)) {
+            if (r.keyColumns.equals(l.toColumns)) continue;
+            int gi = r.groupingIndex(ReconSetup.toGrouping(l));
+            String[] mv = gi < 0 ? null : moved(e, gi, null);
+            if (mv != null) return new ReviewSnapshot.DriverInfo(movedId(mv[0], mv[1]), List.of(self));
+        }
+        List<List<Step>> chains = rootCauses(feed, e, new HashSet<>(Set.of(feed)), 0);
+        if (!chains.isEmpty()) {
+            List<String> roots = rootIds(chains);
+            return new ReviewSnapshot.DriverInfo("REF:" + String.join("+", roots), roots);
+        }
+        return new ReviewSnapshot.DriverInfo("OWN:" + String.join(",", idx(feed).changedColumns(e)), List.of(self));
+    }
+
+    /** Effective review status of a row (null without annotations). */
+    public ReviewSnapshot.Effective effective(String feed, Entry e) {
+        if (review == null || review.isEmpty() || !e.hasIssue()) return null;
+        return review.effective(feed, e.key(), () -> driverInfo(feed, e));
     }
 
     /** Change of measure c attributable to scope: a row that moved in/out counts only its side inside the scope. */
@@ -506,12 +654,12 @@ public final class ReconGraph {
         return m;
     }
 
-    private String bucketLabel(Bucket b, String yName) {
+    private String bucketLabel(Bucket b) {
         Map<String, List<List<Step>>> byRoot = new TreeMap<>();
         for (List<Step> ch : b.chains) byRoot.computeIfAbsent(ch.get(ch.size() - 1).id(), k -> new ArrayList<>()).add(ch);
         List<String> labels = new ArrayList<>();
         for (List<List<Step>> chs : byRoot.values()) labels.add(rootLabel(chs));
-        return String.join(" + ", labels) + (b.own == null || b.own.isEmpty() ? "" : " → " + yName + " changed: " + String.join(", ", b.own));
+        return String.join(" + ", labels);
     }
 
     private static boolean sameChain(List<Step> a, List<Step> b) {
@@ -521,12 +669,15 @@ public final class ReconGraph {
     }
 
     private static final class Bucket {
-        String kind, label;
+        String id, kind, label, from, to;
         int count;
         List<String[]> samples = new ArrayList<>();
+        List<String> keys = new ArrayList<>();
         Map<String, BigDecimal> deltas = new LinkedHashMap<>();
         List<List<Step>> chains;
-        List<String> own;
+        List<String> roots;
+        Map<String, Integer> own = new LinkedHashMap<>();
+        ReviewSnapshot.Counter review = new ReviewSnapshot.Counter();
     }
 
     /** Rows of other feeds that reference this row, and whether they changed (flags possibly stale dependants). */

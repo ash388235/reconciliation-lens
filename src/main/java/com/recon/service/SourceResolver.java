@@ -40,6 +40,7 @@ public class SourceResolver {
         public ReconJob.SourceInfo info() {
             ReconJob.SourceInfo i = new ReconJob.SourceInfo();
             i.ref = ref; i.location = location; i.fileName = fileName; i.bytes = bytes; i.modified = modified;
+            i.modifiedAt = modified > 0 ? java.time.Instant.ofEpochMilli(modified).toString() : null;
             return i;
         }
     }
@@ -68,7 +69,8 @@ public class SourceResolver {
         if (isS3(info.location)) return s3Source(info.ref, info.location);
         if (info.location != null && info.location.startsWith("file:")) {
             Path p = Path.of(info.location.substring(5));
-            if (Files.isRegularFile(p)) return local(info.ref, p, info.fileName, info.location);
+            // only files this server may read (uploads, S3 spool, input roots; symlinks resolved), else re-validate the ref
+            if (Files.isRegularFile(p) && uploads.isAllowedLocal(p, spool)) return local(info.ref, p, info.fileName, info.location);
         }
         return resolve(info.ref);
     }
@@ -103,10 +105,13 @@ public class SourceResolver {
             if (!fresh) {
                 Files.createDirectories(local.getParent());
                 Path tmp = Files.createTempFile(local.getParent(), "dl-", ".tmp");
-                try (InputStream in = s3.client().getObject(GetObjectRequest.builder().bucket(bk[0]).key(bk[1]).build())) {
+                java.security.MessageDigest md = Checksums.sha256();
+                try (InputStream in = new java.security.DigestInputStream(
+                        s3.client().getObject(GetObjectRequest.builder().bucket(bk[0]).key(bk[1]).build()), md)) {
                     Files.copy(in, tmp, StandardCopyOption.REPLACE_EXISTING);
                     Files.move(tmp, local, StandardCopyOption.REPLACE_EXISTING);
                     Files.writeString(tag, etag, StandardCharsets.UTF_8);
+                    uploads.checksums().remember(local, Checksums.hex(md));   // hashed while downloading
                 } catch (RuntimeException e) {
                     throw new IOException("Cannot download " + uri + ": " + e.getMessage(), e);
                 } finally {

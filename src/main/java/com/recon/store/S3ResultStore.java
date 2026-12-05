@@ -116,6 +116,35 @@ public class S3ResultStore implements ResultStore {
     }
 
     @Override
+    public List<String> list(String jobId, String filePrefix) throws IOException {
+        ResultStore.check(jobId, null);
+        String p = prefix + jobId + "/";
+        List<String> out = new ArrayList<>();
+        try {
+            String token = null;
+            do {
+                ListObjectsV2Response r = c().listObjectsV2(ListObjectsV2Request.builder().bucket(bucket)
+                        .prefix(p + (filePrefix == null ? "" : filePrefix)).continuationToken(token).build());
+                for (S3Object o : r.contents()) out.add(o.key().substring(p.length()));
+                token = Boolean.TRUE.equals(r.isTruncated()) ? r.nextContinuationToken() : null;
+            } while (token != null);
+        } catch (RuntimeException e) {
+            throw new IOException("Could not list " + p + ": " + e.getMessage(), e);
+        }
+        out.sort(null);
+        return out;
+    }
+
+    @Override
+    public void delete(String jobId, String name) throws IOException {
+        try {
+            c().deleteObject(DeleteObjectRequest.builder().bucket(bucket).key(key(jobId, name)).build());
+        } catch (RuntimeException e) {
+            throw new IOException("Could not delete " + location() + jobId + "/" + name + ": " + e.getMessage(), e);
+        }
+    }
+
+    @Override
     public void deleteJob(String jobId) throws IOException {
         ResultStore.check(jobId, null);
         String p = prefix + jobId + "/";

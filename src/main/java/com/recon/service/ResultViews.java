@@ -35,7 +35,7 @@ public final class ResultViews {
     /** Scope of a view: a whole feed, or the rows of one grouping (link) having one of the given values. */
     public record Scope(int grouping, Set<String> groups, boolean byKey) {
         public static final Scope ALL = new Scope(-1, null, false);
-        boolean all() { return groups == null; }
+        public boolean all() { return groups == null; }
     }
 
     // ------------------------------------------------------------------ summary
@@ -99,7 +99,9 @@ public final class ResultViews {
                 }
             }
             for (Entry e : rows) if (e.d() != null) { for (int i : e.d().mismatch()) mism[i]++; cells += e.d().mismatch().length; }
-            m.put("groups", sc.groups().stream().map(ResultViews::display).toList());
+            List<String> gl = sc.groups().stream().map(ResultViews::display).toList();
+            m.put("groups", gl.size() > 200 ? gl.subList(0, 200) : gl);
+            m.put("groupsTotal", gl.size());
             boolean match = rowsA == rowsB && onlyA == 0 && onlyB == 0 && withDiffs == 0;
             m.put("status", match ? "MATCH" : "DIFF");
         }
@@ -139,7 +141,7 @@ public final class ResultViews {
     }
 
     /** All stored rows in scope. */
-    static List<Entry> rows(ResultIndex ix, Scope sc) {
+    public static List<Entry> rows(ResultIndex ix, Scope sc) {
         if (sc.all()) return ix.all();
         if (sc.byKey()) {
             List<Entry> out = new ArrayList<>();
@@ -154,6 +156,62 @@ public final class ResultViews {
 
     public static Map<String, Object> page(ResultIndex ix, Scope sc, String tab, Query q,
                                            Function<Entry, List<Map<String, Object>>> links) {
+        return page(ix, sc, tab, q, links, null);
+    }
+
+    /** Column layout fields shared by row responses: keyColumns, columns, headersA, headersB. */
+    public static void layout(DiffResult r, Map<String, Object> m) {
+        m.put("keyColumns", r.keyColumns);
+        List<Map<String, Object>> cols = new ArrayList<>();
+        for (int i = 0; i < r.compareColumns.size(); i++)
+            cols.add(Map.of("name", r.compareColumns.get(i), "numeric", r.numeric[i], "rule", r.columnRules.get(i)));
+        m.put("columns", cols);
+        m.put("headersA", r.headersA);
+        m.put("headersB", r.headersB);
+    }
+
+    /**
+     * One row in the shape used by /rows: key, rawKey, status, cells (matched keys) or row (one side, in that side's
+     * header order), links (if given) and annotation (if given; null when the row has no review status).
+     */
+    public static Map<String, Object> rowJson(DiffResult r, Entry e, Function<Entry, List<Map<String, Object>>> links,
+                                              Function<Entry, Map<String, Object>> annotation) {
+        Map<String, Object> row = new LinkedHashMap<>();
+        row.put("key", e.keyValues());
+        row.put("rawKey", e.key());
+        row.put("status", e.kind() == Kind.EQUAL ? "MATCH" : e.kind() == Kind.DIFF ? "DIFF" : e.kind() == Kind.ONLY_A ? "ONLY_A" : "ONLY_B");
+        if (e.s() != null) {
+            row.put("row", e.s().row());
+            row.put("side", e.kind() == Kind.ONLY_A ? "A" : "B");
+        }
+        if (e.d() != null) {
+            Set<Integer> mm = new HashSet<>();
+            for (int i : e.d().mismatch()) mm.add(i);
+            List<Map<String, Object>> cells = new ArrayList<>();
+            for (int i = 0; i < e.d().a().length; i++) {
+                Map<String, Object> c = new HashMap<>();
+                c.put("a", e.d().a()[i]);
+                c.put("b", e.d().b()[i]);
+                c.put("m", mm.contains(i));
+                if (r.numeric[i]) {
+                    BigDecimal x = CellComparer.parse(e.d().a()[i]), y = CellComparer.parse(e.d().b()[i]);
+                    if (x != null && y != null && x.compareTo(y) != 0) {
+                        c.put("d", CellComparer.plain(y.subtract(x)));
+                        c.put("p", pct(x, y));
+                    }
+                }
+                cells.add(c);
+            }
+            row.put("cells", cells);
+        }
+        if (links != null) row.put("links", links.apply(e));
+        if (annotation != null) row.put("annotation", annotation.apply(e));
+        return row;
+    }
+
+    public static Map<String, Object> page(ResultIndex ix, Scope sc, String tab, Query q,
+                                           Function<Entry, List<Map<String, Object>>> links,
+                                           Function<Entry, Map<String, Object>> annotation) {
         DiffResult r = ix.result();
         List<Entry> src = rows(ix, sc);
         List<Entry> sel = new ArrayList<>();
@@ -186,44 +244,12 @@ public final class ResultViews {
         m.put("total", sel.size());
         m.put("page", q.page());
         m.put("size", q.size());
-        m.put("keyColumns", r.keyColumns);
-        List<Map<String, Object>> cols = new ArrayList<>();
-        for (int i = 0; i < r.compareColumns.size(); i++)
-            cols.add(Map.of("name", r.compareColumns.get(i), "numeric", r.numeric[i], "rule", r.columnRules.get(i)));
-        m.put("columns", cols);
+        layout(r, m);
         boolean side = tab.equals("onlyA") || tab.equals("onlyB");
         if (side) m.put("headers", tab.equals("onlyA") ? r.headersA : r.headersB);
         List<Map<String, Object>> rows = new ArrayList<>();
         int from = Math.min(sel.size(), Math.max(0, q.page()) * q.size());
-        for (Entry e : sel.subList(from, Math.min(sel.size(), from + q.size()))) {
-            Map<String, Object> row = new LinkedHashMap<>();
-            row.put("key", e.keyValues());
-            row.put("rawKey", e.key());
-            row.put("status", e.kind() == Kind.EQUAL ? "MATCH" : e.kind() == Kind.DIFF ? "DIFF" : e.kind() == Kind.ONLY_A ? "ONLY_A" : "ONLY_B");
-            if (e.s() != null) row.put("row", e.s().row());
-            if (e.d() != null) {
-                Set<Integer> mm = new HashSet<>();
-                for (int i : e.d().mismatch()) mm.add(i);
-                List<Map<String, Object>> cells = new ArrayList<>();
-                for (int i = 0; i < e.d().a().length; i++) {
-                    Map<String, Object> c = new HashMap<>();
-                    c.put("a", e.d().a()[i]);
-                    c.put("b", e.d().b()[i]);
-                    c.put("m", mm.contains(i));
-                    if (r.numeric[i]) {
-                        BigDecimal x = CellComparer.parse(e.d().a()[i]), y = CellComparer.parse(e.d().b()[i]);
-                        if (x != null && y != null && x.compareTo(y) != 0) {
-                            c.put("d", CellComparer.plain(y.subtract(x)));
-                            c.put("p", pct(x, y));
-                        }
-                    }
-                    cells.add(c);
-                }
-                row.put("cells", cells);
-            }
-            if (links != null) row.put("links", links.apply(e));
-            rows.add(row);
-        }
+        for (Entry e : sel.subList(from, Math.min(sel.size(), from + q.size()))) rows.add(rowJson(r, e, links, annotation));
         m.put("rows", rows);
         m.put("truncated", r.diffRowsTruncated || r.onlyATruncated || r.onlyBTruncated || ("all".equals(f) && r.equalRowsTruncated));
         return m;
@@ -240,13 +266,23 @@ public final class ResultViews {
         return false;
     }
 
+    private static long issues(DiffResult.GroupStats g) { return g.withDiffs + g.onlyA + g.onlyB; }
+
     /** Groups of one grouping (e.g. trades by portfolio, or by collateral) with counts. */
+    /** sort: name (default), issues (most rows with issues first), rows (most rows first). */
     public static Map<String, Object> groupsPage(DiffResult r, int gi, Query q) {
+        Comparator<Map.Entry<String, DiffResult.GroupStats>> byName = Map.Entry.comparingByKey();
+        Comparator<Map.Entry<String, DiffResult.GroupStats>> order = switch (q.sort() == null ? "name" : q.sort()) {
+            case "issues" -> Comparator.comparingLong((Map.Entry<String, DiffResult.GroupStats> e) -> issues(e.getValue())).reversed().thenComparing(byName);
+            case "rows" -> Comparator.comparingLong((Map.Entry<String, DiffResult.GroupStats> e) -> Math.max(e.getValue().rowsA, e.getValue().rowsB)).reversed().thenComparing(byName);
+            case "name", "" -> byName;
+            default -> throw new IllegalArgumentException("sort for groups must be name, issues or rows");
+        };
         var all = r.groups.get(gi).entrySet().stream()
-                .filter(e -> "all".equals(q.filter()) || (e.getValue().withDiffs + e.getValue().onlyA + e.getValue().onlyB) > 0)
+                .filter(e -> "all".equals(q.filter()) || issues(e.getValue()) > 0)
                 .filter(e -> q.search() == null || q.search().isBlank()
                         || display(e.getKey()).toLowerCase(Locale.ROOT).contains(q.search().toLowerCase(Locale.ROOT)))
-                .sorted(Map.Entry.comparingByKey())
+                .sorted(order)
                 .toList();
         Map<String, Object> m = new LinkedHashMap<>();
         m.put("total", all.size());
@@ -267,6 +303,7 @@ public final class ResultViews {
             row.put("withDiffs", g.withDiffs);
             row.put("onlyA", g.onlyA);
             row.put("onlyB", g.onlyB);
+            row.put("issues", issues(g));
             rows.add(row);
         }
         m.put("rows", rows);

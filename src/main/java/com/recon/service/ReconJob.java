@@ -21,6 +21,11 @@ public class ReconJob {
     public volatile Status status = Status.QUEUED;
     public volatile String message = "Queued";
     public volatile String error;
+    /** Who started the job (authenticated user, X-User header, CLI user or "anonymous"). */
+    public String runBy;
+    /** Application version that ran the job. */
+    public String appVersion;
+    public volatile Instant started;
     public final List<String> log = new ArrayList<>();
     /** Diff result per feed id, in setup order. Loaded lazily for jobs restored from the result store. */
     public final Map<String, DiffResult> results = Collections.synchronizedMap(new LinkedHashMap<>());
@@ -50,6 +55,10 @@ public class ReconJob {
         public String fileName;
         public long bytes;
         public long modified;
+        /** modified as ISO-8601. */
+        public String modifiedAt;
+        /** SHA-256 of the input (hex), recorded for the audit trail (null if checksums are off or failed). */
+        public String sha256;
     }
 
     /** Values of some columns that an on-demand feed has been diffed for. */

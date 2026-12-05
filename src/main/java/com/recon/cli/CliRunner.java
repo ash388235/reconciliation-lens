@@ -1,0 +1,297 @@
+package com.recon.cli;
+
+import com.recon.review.ReviewService;
+import com.recon.security.CurrentUser;
+import com.recon.service.*;
+import com.recon.template.Template;
+import com.recon.template.TemplateService;
+import org.springframework.stereotype.Component;
+import tools.jackson.databind.DeserializationFeature;
+import tools.jackson.databind.json.JsonMapper;
+
+import java.io.OutputStream;
+import java.io.PrintStream;
+import java.math.BigDecimal;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.*;
+
+/**
+ * One headless reconciliation (CI gating). Options:
+ * <pre>
+ *   --template=NAME [--version=N]          run a saved template, or
+ *   --setup=FILE.json                      run a ReconSetup from a file
+ *   --source=FEED=BASELINE,TESTRUN         override a feed's inputs (repeatable; "--source FEED=A,B" also works)
+ *   --param=NAME=VALUE                     placeholder value for template sources, e.g. --param=date=2026-12-04
+ *   --out=DIR                              where summary.json and one Excel report per feed are written (required)
+ *   --thresholds=FILE.json                 optional pass / fail limits (see docs/API.md, "CLI")
+ *   --user=NAME                            recorded as runBy (default: OS user)
+ *   --timeout-minutes=N                    give up after N minutes (default 720)
+ * </pre>
+ * Local file paths are read directly (no recon.input-root needed on the command line). Exit codes: 0 pass,
+ * 1 unexplained differences or threshold breached, 2 error.
+ */
+@Component
+public class CliRunner {
+    public static final int PASS = 0, FAIL = 1, ERROR = 2;
+
+    private final JobService jobs;
+    private final TemplateService templates;
+    private final ReviewService review;
+    private final UploadStore uploads;
+    private final JsonMapper json;
+
+    public CliRunner(JobService jobs, TemplateService templates, ReviewService review, UploadStore uploads, JsonMapper json) {
+        this.jobs = jobs;
+        this.templates = templates;
+        this.review = review;
+        this.uploads = uploads;
+        this.json = json.rebuild().disable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES).build();
+    }
+
+    /** Parsed command line. */
+    static final class Options {
+        String template, setup, out, thresholds, user;
+        Integer version;
+        long timeoutMinutes = 720;
+        Map<String, Map<String, String>> sources = new LinkedHashMap<>();
+        Map<String, String> params = new LinkedHashMap<>();
+    }
+
+    static Options parse(String[] args) {
+        Options o = new Options();
+        for (int i = 0; i < args.length; i++) {
+            String a = args[i];
+            String v = a.contains("=") ? a.substring(a.indexOf('=') + 1) : (i + 1 < args.length && !args[i + 1].startsWith("--") ? args[++i] : null);
+            String k = a.contains("=") ? a.substring(0, a.indexOf('=')) : a;
+            switch (k) {
+                case "--cli" -> { if (!a.contains("=") && v != null) i--; }     // flag
+                case "--template" -> o.template = v;
+                case "--version" -> o.version = Integer.valueOf(req(k, v));
+                case "--setup" -> o.setup = v;
+                case "--out" -> o.out = v;
+                case "--thresholds" -> o.thresholds = v;
+                case "--user" -> o.user = v;
+                case "--timeout-minutes" -> o.timeoutMinutes = Long.parseLong(req(k, v));
+                case "--source" -> {
+                    String s = req(k, v);
+                    int eq = s.indexOf('=');
+                    String[] ab = eq < 0 ? new String[0] : s.substring(eq + 1).split(",", 2);
+                    if (eq < 0 || ab.length != 2) throw new IllegalArgumentException("--source must be FEED=BASELINE,TESTRUN, not " + s);
+                    o.sources.put(s.substring(0, eq), new LinkedHashMap<>(Map.of("baseline", ab[0].trim(), "testrun", ab[1].trim())));
+                }
+                case "--param" -> {
+                    String s = req(k, v);
+                    int eq = s.indexOf('=');
+                    if (eq < 0) throw new IllegalArgumentException("--param must be NAME=VALUE");
+                    o.params.put(s.substring(0, eq), s.substring(eq + 1));
+                }
+                default -> {
+                    if (!a.contains("=") && v != null) i--;       // unknown flag (Spring --recon.* etc.): do not eat the next arg
+                }
+            }
+        }
+        if (o.out == null || o.out.isBlank()) throw new IllegalArgumentException("--out=DIR is required");
+        if ((o.template == null) == (o.setup == null)) throw new IllegalArgumentException("Give exactly one of --template=NAME or --setup=FILE.json");
+        return o;
+    }
+
+    private static String req(String k, String v) {
+        if (v == null || v.isBlank()) throw new IllegalArgumentException(k + " needs a value");
+        return v;
+    }
+
+    public int run(String[] args) {
+        return run(args, System.out, System.err);
+    }
+
+    public int run(String[] args, PrintStream out, PrintStream err) {
+        Options o;
+        try {
+            o = parse(args);
+        } catch (RuntimeException e) {
+            err.println("ERROR: " + e.getMessage());
+            return ERROR;
+        }
+        String user = o.user != null && !o.user.isBlank() ? o.user : System.getProperty("user.name", "cli");
+        return CurrentUser.as(user, () -> execute(o, user, out, err));
+    }
+
+    private int execute(Options o, String user, PrintStream out, PrintStream err) {
+        Path outDir = Path.of(o.out);
+        Map<String, Object> report = new LinkedHashMap<>();
+        report.put("startedAt", Instant.now().toString());
+        report.put("user", user);
+        report.put("appVersion", AppVersion.version());
+        try {
+            Files.createDirectories(outDir);
+            ReconSetup setup = setup(o);
+            localFiles(setup);
+            ReconJob job = jobs.submit(setup, user);
+            report.put("jobId", job.id);
+            out.println("Reconciliation " + job.id + " started: " + setup.name);
+            Instant deadline = Instant.now().plus(Duration.ofMinutes(o.timeoutMinutes));
+            while (job.status != ReconJob.Status.DONE && job.status != ReconJob.Status.FAILED) {
+                if (Instant.now().isAfter(deadline)) throw new IllegalStateException("Timed out after " + o.timeoutMinutes + " minutes");
+                Thread.sleep(200);
+                job = jobs.get(job.id);
+            }
+            if (job.status == ReconJob.Status.FAILED) throw new IllegalStateException("Reconciliation failed: " + job.error);
+            int code = evaluate(job, o, report);
+            for (ReconSetup.Feed f : job.setup.feeds) {
+                if (job.result(f.id) == null) continue;
+                Path x = outDir.resolve(f.id + ".xlsx");
+                try (OutputStream os = Files.newOutputStream(x)) {
+                    ExcelExporter.write(job, f.id, ResultViews.Scope.ALL, null, os);
+                }
+            }
+            report.put("exitCode", code);
+            write(outDir, report);
+            out.println((code == PASS ? "PASS" : "FAIL") + ": " + report.get("verdict") + " (job " + job.id + ", report in " + outDir.toAbsolutePath() + ")");
+            for (Object r : (List<?>) report.get("reasons")) out.println("  - " + r);
+            return code;
+        } catch (Throwable e) {
+            if (e instanceof InterruptedException) Thread.currentThread().interrupt();
+            String msg = e.getMessage() == null ? e.toString() : e.getMessage();
+            err.println("ERROR: " + msg);
+            report.put("exitCode", ERROR);
+            report.put("verdict", "ERROR");
+            report.put("error", msg);
+            try { write(outDir, report); } catch (Exception ignored) { }
+            return ERROR;
+        }
+    }
+
+    private void write(Path outDir, Map<String, Object> report) throws java.io.IOException {
+        report.put("finishedAt", Instant.now().toString());
+        Files.write(outDir.resolve("summary.json"), json.writerWithDefaultPrettyPrinter().writeValueAsBytes(report));
+    }
+
+    private ReconSetup setup(Options o) throws Exception {
+        TemplateService.RunRequest rr = new TemplateService.RunRequest();
+        rr.sources = o.sources;
+        rr.params = o.params;
+        rr.version = o.version;
+        if (o.template != null) {
+            Template t = templates.store().get(o.template, o.version);
+            return templates.prepare(t, rr);
+        }
+        ReconSetup s = json.readValue(Path.of(o.setup).toFile(), ReconSetup.class);
+        s.normalise();
+        Template t = new Template();
+        t.name = s.name == null ? "cli" : s.name;
+        t.setup = s;
+        ReconSetup p = templates.prepare(t, rr);       // same source overrides and placeholders as a template
+        p.template = null;
+        p.templateVersion = null;
+        p.name = s.name != null ? s.name : p.name;
+        return p;
+    }
+
+    /** Local paths given on the command line are registered directly (no recon.input-root needed headless). */
+    private void localFiles(ReconSetup s) throws Exception {
+        for (ReconSetup.Feed f : s.feeds) {
+            f.baseline = local(f.baseline);
+            f.testrun = local(f.testrun);
+        }
+    }
+
+    private String local(String ref) throws Exception {
+        if (ref == null || SourceResolver.isS3(ref)) return ref;
+        String p = ref.startsWith("file:") ? ref.substring(5) : ref;
+        Path path = Path.of(p);
+        if (!Files.isRegularFile(path)) {
+            if (SourceResolver.isPath(ref) || p.contains("/") || p.contains("\\") || p.contains("."))
+                throw new IllegalArgumentException("Input file not found: " + ref);
+            return ref;                                   // an upload id
+        }
+        Path real = path.toRealPath();
+        return uploads.register(real, real.getFileName().toString(), "file:" + real).id();
+    }
+
+    /** Verdict, reasons and per-feed numbers; returns the exit code. */
+    @SuppressWarnings("unchecked")
+    int evaluate(ReconJob job, Options o, Map<String, Object> report) throws Exception {
+        Map<String, Object> th = o.thresholds == null ? Map.of() : json.readValue(Path.of(o.thresholds).toFile(), Map.class);
+        Map<String, Object> rv = review.jobReview(job);
+        List<String> reasons = new ArrayList<>();
+        List<Map<String, Object>> feeds = new ArrayList<>();
+        for (ReconSetup.Feed f : job.setup.feeds) {
+            if (job.result(f.id) == null) continue;
+            Map<String, Object> sum = ResultViews.summary(job.index(f.id), ResultViews.Scope.ALL);
+            Map<String, Object> fr = (Map<String, Object>) ((Map<String, Object>) rv.get("feeds")).get(f.id);
+            Map<String, Object> fm = new LinkedHashMap<>();
+            fm.put("id", f.id);
+            fm.put("name", f.config.name);
+            fm.put("onDemand", f.onDemand);
+            fm.put("status", job.feedStatus(f.id));
+            fm.put("summary", sum);
+            fm.put("review", fr);
+            feeds.add(fm);
+            long unexplained = ((Number) fr.get("unexplained")).longValue();
+            long issues = ((Number) fr.get("rowsWithIssues")).longValue();
+            Long maxUn = limit(th.get("maxUnexplainedRows"), f.id);
+            long allowedUn = maxUn == null ? 0 : maxUn;
+            if (unexplained > allowedUn)
+                reasons.add(f.id + ": " + unexplained + " row(s) with unexplained differences (allowed " + allowedUn + ")");
+            Long maxIssues = limit(th.get("maxRowsWithIssues"), f.id);
+            if (maxIssues != null && issues > maxIssues)
+                reasons.add(f.id + ": " + issues + " row(s) with differences (allowed " + maxIssues + ")");
+            for (Map<String, Object> c : (List<Map<String, Object>>) sum.get("columns")) {
+                String col = (String) c.get("column");
+                BigDecimal maxTotal = decimal(th.get("maxAbsTotalDelta"), f.id + "." + col);
+                if (maxTotal != null && c.get("totalDiff") != null) {
+                    BigDecimal d = new BigDecimal((String) c.get("totalDiff")).abs();
+                    if (d.compareTo(maxTotal) > 0) reasons.add(f.id + "." + col + ": |total change| " + d.toPlainString() + " exceeds " + maxTotal.toPlainString());
+                }
+                BigDecimal maxRow = decimal(th.get("maxAbsRowDelta"), f.id + "." + col);
+                if (maxRow != null) {
+                    ResultIndex ix = job.index(f.id);
+                    BigDecimal worst = BigDecimal.ZERO;
+                    String at = null;
+                    for (ResultIndex.Entry e : ix.all()) {
+                        if (!e.hasIssue()) continue;
+                        BigDecimal d = ix.delta(e, col);
+                        if (d != null && d.abs().compareTo(worst) > 0) { worst = d.abs(); at = ResultViews.display(e.key()); }
+                    }
+                    if (worst.compareTo(maxRow) > 0) reasons.add(f.id + "." + col + ": row " + at + " changed by " + worst.toPlainString() + " (allowed " + maxRow.toPlainString() + ")");
+                }
+            }
+        }
+        report.put("name", job.setup.name);
+        report.put("template", job.setup.template);
+        report.put("templateVersion", job.setup.templateVersion);
+        report.put("status", job.status.name());
+        report.put("runBy", job.runBy);
+        report.put("rowsWithIssues", rv.get("rowsWithIssues"));
+        report.put("unexplained", rv.get("unexplained"));
+        report.put("thresholds", th);
+        report.put("feeds", feeds);
+        report.put("reasons", reasons);
+        report.put("verdict", reasons.isEmpty()
+                ? (((Number) rv.get("rowsWithIssues")).longValue() == 0 ? "MATCH" : "ALL_DIFFERENCES_EXPLAINED")
+                : "UNEXPLAINED_DIFFERENCES");
+        return reasons.isEmpty() ? PASS : FAIL;
+    }
+
+    /** A number, or a map by feed id with "*" as default. */
+    @SuppressWarnings("unchecked")
+    private static Long limit(Object spec, String feed) {
+        if (spec == null) return null;
+        if (spec instanceof Number n) return n.longValue();
+        if (spec instanceof Map<?, ?> m) {
+            Object v = ((Map<String, Object>) m).containsKey(feed) ? m.get(feed) : m.get("*");
+            return v instanceof Number n ? n.longValue() : null;
+        }
+        return null;
+    }
+
+    @SuppressWarnings("unchecked")
+    private static BigDecimal decimal(Object spec, String feedColumn) {
+        if (!(spec instanceof Map<?, ?> m)) return null;
+        Object v = ((Map<String, Object>) m).get(feedColumn);
+        return v == null ? null : new BigDecimal(v.toString());
+    }
+}

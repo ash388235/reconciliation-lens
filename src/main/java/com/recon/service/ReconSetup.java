@@ -17,6 +17,9 @@ import java.util.List;
  */
 public class ReconSetup {
     public String name;
+    /** Set when the job was started from a saved template: its name and version (rules of that template apply). */
+    public String template;
+    public Integer templateVersion;
     public List<Feed> feeds = new ArrayList<>();
     public List<Link> links = new ArrayList<>();
 
