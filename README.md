@@ -6,6 +6,10 @@ and shows what changed. Built for risk / Basel regression checks: compare portfo
 
 ## Run it
 
+**New here? Start with [docs/LOCAL_SETUP.md](docs/LOCAL_SETUP.md)** (install, build, run, try the demo, run the tests on
+your own machine). Design: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). Requirements and development plan:
+[docs/DEVELOPMENT_PLAN.md](docs/DEVELOPMENT_PLAN.md).
+
 Pick whichever fits your infrastructure. All of them start the same app on port 8080; open
 http://localhost:8080 and click **Run demo** for a sample Basel reconciliation
 (portfolio → trades → collateral → securities, with planted changes to find and explain).
