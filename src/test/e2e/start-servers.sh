@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Starts two throw-away servers for the e2e tests from target/reconcile-app-*.jar, serving the UI from the source tree.
+# Starts two throw-away servers for the e2e tests from target/reconciliation-lens-*.jar, serving the UI from the source tree.
 set -euo pipefail
 cd "$(dirname "$0")/../../.."
-JAR=$(ls target/reconcile-app-*.jar | head -1)
+JAR=$(ls target/reconciliation-lens-*.jar | head -1)
 STATIC="--spring.web.resources.static-locations=file:$PWD/src/main/resources/static/"
 TMP=${TMPDIR:-/tmp}
 rm -rf "$TMP/recon-e2e-open" "$TMP/recon-e2e-sec" "$TMP/recon-e2e-cap"

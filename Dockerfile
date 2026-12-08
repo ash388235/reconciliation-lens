@@ -4,7 +4,7 @@ WORKDIR /src
 COPY pom.xml .
 RUN mvn -q -B dependency:go-offline
 COPY src ./src
-RUN mvn -q -B -DskipTests package && cp target/reconcile-app-*.jar /app.jar
+RUN mvn -q -B -DskipTests package && cp target/reconciliation-lens-*.jar /app.jar
 
 # ---- run ----
 FROM eclipse-temurin:21-jre

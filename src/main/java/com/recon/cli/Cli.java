@@ -9,7 +9,7 @@ import java.util.ArrayList;
 import java.util.List;
 
 /**
- * Headless entry point: {@code java -jar reconcile-app.jar --cli ...} runs one reconciliation without the web
+ * Headless entry point: {@code java -jar reconciliation-lens.jar --cli ...} runs one reconciliation without the web
  * server and exits 0 (match, or only annotated-expected differences), 1 (unexplained differences or a threshold
  * breached) or 2 (error). See {@link CliRunner} for the options.
  */

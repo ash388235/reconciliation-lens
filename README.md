@@ -1,4 +1,4 @@
-# Reconcile: baseline vs test run diff tool
+# Reconciliation Lens: baseline vs test run diff tool
 
 Spring Boot 4 app (Java 21) with a web UI that compares a **baseline (A)** and a **test run (B)** of the same feed
 and shows what changed. Built for risk / Basel regression checks: compare portfolio-level numbers
@@ -20,7 +20,7 @@ docker compose --profile s3 up --build     # also starts MinIO (S3) for trying t
 **Plain Java on a Unix server** (Java 21+, Maven 3.9+ to build)
 ```bash
 mvn -DskipTests package
-bin/recon.sh                                # or: java -Xmx48g -jar target/reconcile-app-0.1.0.jar
+bin/recon.sh                                # or: java -Xmx48g -jar target/reconciliation-lens-0.1.0.jar
 ```
 A systemd unit is in `deploy/systemd/recon.service`.
 
@@ -202,8 +202,8 @@ Example config is in `examples/basel_portfolio.json` and `examples/basel_trades.
 ## CLI / CI gating
 
 ```bash
-java -jar target/reconcile-app-0.1.0.jar --cli --template="Basel RWA" --param=date=2026-12-04 --out=out/
-java -jar target/reconcile-app-0.1.0.jar --cli --setup=setup.json --source=trades=/data/a.csv,/data/b.csv \
+java -jar target/reconciliation-lens-0.1.0.jar --cli --template="Basel RWA" --param=date=2026-12-04 --out=out/
+java -jar target/reconciliation-lens-0.1.0.jar --cli --setup=setup.json --source=trades=/data/a.csv,/data/b.csv \
      --thresholds=thresholds.json --out=out/
 ```
 Writes `out/summary.json` (with a `verdict`) and an Excel report per feed. Exit code 0 = `MATCH`,

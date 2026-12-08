@@ -11,7 +11,7 @@ spec:
     spec:
       containers:
         - name: recon
-          image: your-registry/reconcile-app:0.1.0
+          image: your-registry/reconciliation-lens:0.1.0
           ports: [{containerPort: 8080}]
           env:
             - {name: RECON_RESULT_STORE, value: "s3://your-bucket/recon/results"}

@@ -484,7 +484,7 @@ Storage: `<result-store>/_audit/events/<yyyy-MM-dd>/<node>.jsonl`, append-only; 
 - `none` (default): no login, every role; the `X-User` header names the user for the audit trail.
 - `basic`: HTTP Basic. Users from `recon.security.users[i].name|password|roles` and/or `recon.security.users-file`
   (lines `name:hash:ROLE1,ROLE2`; hash `$2a$...` BCrypt, `{bcrypt}...` or `{noop}plain` for tests). Generate a hash:
-  `java -jar reconcile-app.jar --hash-password=SECRET`. After the first request a session cookie (HttpOnly,
+  `java -jar reconciliation-lens.jar --hash-password=SECRET`. After the first request a session cookie (HttpOnly,
   SameSite=Strict) carries the login. The browser shows its login dialog on the first 401.
 - `oidc`: OAuth2 resource server. Bearer JWTs validated against `recon.security.oidc.issuer-uri` (discovery) or
   `jwk-set-uri`, optional `audience`. Roles from claim `roles-claim` (dotted path for nested claims such as
@@ -529,8 +529,8 @@ store locations from anonymous callers.
 ## 10. CLI / CI gating
 
 ```
-java -jar reconcile-app.jar --cli --template=NAME [--version=N] [--param=date=2026-12-04] --out=DIR
-java -jar reconcile-app.jar --cli --setup=setup.json [--source=FEED=BASELINE,TESTRUN ...] --out=DIR
+java -jar reconciliation-lens.jar --cli --template=NAME [--version=N] [--param=date=2026-12-04] --out=DIR
+java -jar reconciliation-lens.jar --cli --setup=setup.json [--source=FEED=BASELINE,TESTRUN ...] --out=DIR
     [--thresholds=thresholds.json] [--user=NAME] [--timeout-minutes=720] [--recon.work-dir=...] [--recon.result-store=...]
 ```
 Runs one reconciliation without the web server, using the same result store (the run can be reviewed in the UI

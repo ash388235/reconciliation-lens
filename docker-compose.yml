@@ -3,7 +3,7 @@
 services:
   recon:
     build: .
-    image: reconcile-app:latest
+    image: reconciliation-lens:latest
     ports: ["8080:8080"]
     environment:
       JAVA_OPTS: "-XX:MaxRAMPercentage=75 -XX:+ExitOnOutOfMemoryError"

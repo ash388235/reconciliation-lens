@@ -96,7 +96,7 @@ public class SecurityConfig {
             throw new IllegalArgumentException("A recon.security user needs a name and a password hash");
         String pw = password.startsWith("$2") ? "{bcrypt}" + password : password;
         if (!pw.startsWith("{")) throw new IllegalArgumentException("Password of user " + name
-                + " must be a BCrypt hash ($2a$...), {bcrypt}... or {noop}... (generate one with: java -jar reconcile-app.jar --hash-password=SECRET)");
+                + " must be a BCrypt hash ($2a$...), {bcrypt}... or {noop}... (generate one with: java -jar reconciliation-lens.jar --hash-password=SECRET)");
         List<String> r = Roles.expand(roles);
         if (r.isEmpty()) throw new IllegalArgumentException("User " + name + " has no known role (one of " + Roles.ALL + ")");
         return User.withUsername(name).password(pw).roles(r.toArray(String[]::new)).build();

@@ -5,7 +5,7 @@ Thanks for helping. The project aims to stay easy to download, build and run any
 ## Build and test
 ```bash
 mvn package            # compiles and runs the full test suite
-mvn -DskipTests package && java -jar target/reconcile-app-*.jar   # run locally on :8080
+mvn -DskipTests package && java -jar target/reconciliation-lens-*.jar   # run locally on :8080
 ```
 The S3 store test runs only when an S3 endpoint is configured (see `ResultStoreTest`).
 

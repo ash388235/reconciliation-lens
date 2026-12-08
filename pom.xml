@@ -12,9 +12,9 @@
     </parent>
 
     <groupId>com.recon</groupId>
-    <artifactId>reconcile-app</artifactId>
+    <artifactId>reconciliation-lens</artifactId>
     <version>0.1.0</version>
-    <name>reconcile-app</name>
+    <name>reconciliation-lens</name>
     <description>Baseline vs test-run dataset reconciliation (risk / Basel feeds)</description>
 
     <properties>
